@@ -177,6 +177,34 @@ const OrderSchema = z.object({
   note: z.string().trim().max(500).nullable().optional(),
 });
 
+function rupeesFromOffer(raw: unknown) {
+  const text = typeof raw === "string" ? raw : "";
+  const match = text.match(/\d+/);
+  if (!match) return 0;
+  const n = Number(match[0]);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/** Rupees off the customer's first shop order. Empty offer, or any earlier order, is zero. */
+async function firstOrderOffer(customerId: string) {
+  const { rows: settings } = await q(`select value from public.app_settings where key = 'platform_rules' limit 1`);
+  const value = settings[0]?.value;
+  let rules: Record<string, unknown> = {};
+  if (value && typeof value === "object") rules = value as Record<string, unknown>;
+  else if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (parsed && typeof parsed === "object") rules = parsed as Record<string, unknown>;
+    } catch {
+      rules = {};
+    }
+  }
+  const rupees = rupeesFromOffer(rules.qr_scan_offer);
+  if (rupees <= 0) return 0;
+  const { rows } = await q(`select 1 from public.shop_orders where customer_id = $1 limit 1`, [customerId]);
+  return rows.length === 0 ? rupees : 0;
+}
+
 /** Line price: the chosen variation's price, else the best bulk tier for the quantity, else the product price. */
 function linePrice(p: Record<string, any>, qty: number, variation?: string | null) {
   const vars = (p.variations ?? []) as Array<{ label: string; price: number }>;
@@ -223,13 +251,17 @@ storeRouter.post(
         unit: p.unit,
       });
     }
-    const total = Math.round(items.reduce((s, i) => s + i.amount, 0) * 100) / 100;
+    const gross = Math.round(items.reduce((s, i) => s + i.amount, 0) * 100) / 100;
+    const offer = await firstOrderOffer(req.userId!);
+    const off = Math.min(offer, gross);
+    const total = Math.round((gross - off) * 100) / 100;
+    const note = [o.note, off > 0 ? `QR offer −₹${off}` : null].filter((part) => part && String(part).trim()).join(" · ") || null;
     const slug = await ensureShopSlug(v.user_id);
     const order = await withTx(async (db) => {
       const { rows } = await db.query(
         `insert into public.shop_orders (code, vendor_id, customer_id, visitor_name, visitor_phone, address, note, items, total_inr, status)
          values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, 'new') returning *`,
-        [slug, v.user_id, req.userId, o.name, o.phone, o.address ?? null, o.note ?? null, JSON.stringify(items), total],
+        [slug, v.user_id, req.userId, o.name, o.phone, o.address ?? null, note, JSON.stringify(items), total],
       );
       return rows[0];
     });

@@ -97,7 +97,7 @@ function defaultDevices(): Device[] {
 const FRAME_W = 300;
 const FRAME_H = 620;
 const LS_VISIBLE = "ko-admin-devices-visible";
-const LS_STATE = (id: string) => `ko-admin-device-${id}`;
+const LS_STATE = (id: string) => `ko-admin-device-v2-${id}`;
 
 type FrameState = { x: number; y: number; zoom: number; minimized: boolean };
 
@@ -124,7 +124,7 @@ function PhoneFrame({ device, indexOffset, onClose }: { device: Device; indexOff
       x: Math.max(16, window.innerWidth - FRAME_W * scale - 36 - indexOffset * 28),
       y: 88 + indexOffset * 24,
       zoom: 1,
-      minimized: false,
+      minimized: true,
     };
   });
 
@@ -190,12 +190,12 @@ function PhoneFrame({ device, indexOffset, onClose }: { device: Device; indexOff
           frameRef.current = el;
         }}
         type="button"
-        className="fixed z-[999] h-14 w-14 rounded-2xl grid place-items-center text-[#1a1208] cursor-grab active:cursor-grabbing"
+        className="fixed z-[999] h-14 w-14 rounded-2xl grid place-items-center text-white cursor-grab active:cursor-grabbing"
         style={{
           left: state.x,
           top: state.y,
           touchAction: "none",
-          background: "linear-gradient(180deg,#fff3c8,#d4af37 60%,#8b6508)",
+          background: "linear-gradient(135deg,#F7A531,#EE6A0D)",
         }}
         onPointerDown={startDrag}
         onDoubleClick={() => persist({ minimized: false })}
@@ -208,7 +208,9 @@ function PhoneFrame({ device, indexOffset, onClose }: { device: Device; indexOff
 
   return (
     <div
-      ref={frameRef}
+      ref={(el) => {
+        frameRef.current = el;
+      }}
       className={`fixed z-[999] select-none ${dragging ? "cursor-grabbing" : ""}`}
       style={{ left: state.x, top: state.y, width: boxW, height: boxH, touchAction: "none" }}
     >

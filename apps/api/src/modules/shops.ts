@@ -4,6 +4,7 @@ import { asyncHandler, fail, ok, serviceUnavailable, zodFail } from "../lib/resp
 import { hasServiceRole } from "../config/env.js";
 import { NearbyShopsSchema, fetchPublicLanding, getNearbyDigitalShops, resolveLandingProject } from "../lib/shops.js";
 import { getPool } from "../lib/pg-client.js";
+import { ensureVendorSchema } from "../lib/apply-vendor-schema.js";
 import { requireAuth } from "../middleware/auth.js";
 import { tryServiceRole } from "../lib/supabase.js";
 import { recordVendorVisit, vendorIdForCode } from "../lib/vendor-visits.js";
@@ -62,7 +63,25 @@ shopsRouter.get(
     });
     if (!parsed.success) return zodFail(res, parsed.error);
     const result = await getNearbyDigitalShops(parsed.data);
-    return result.ok ? ok(res, result) : fail(res, 400, result.error, result);
+    if (!result.ok) return fail(res, 400, result.error, result);
+    const ids = [...new Set(result.shops.map((s) => s.user_id).filter((id): id is string => !!id && /^[0-9a-f-]{36}$/i.test(id)))];
+    if (!ids.length) return ok(res, result);
+    try {
+      const { rows } = await getPool().query(
+        `select user_id::text as user_id, min(price)::float as price_min
+           from public.shop_products
+          where user_id = any($1::uuid[]) and coalesce(is_active, true) and price is not null
+          group by user_id`,
+        [ids],
+      );
+      const by = new Map(rows.map((r) => [String(r.user_id), Number(r.price_min)]));
+      return ok(res, {
+        ...result,
+        shops: result.shops.map((s) => ({ ...s, price_min: s.user_id ? (by.get(String(s.user_id)) ?? null) : null })),
+      });
+    } catch {
+      return ok(res, result);
+    }
   }),
 );
 
@@ -208,5 +227,211 @@ shopsRouter.post(
       [code, proj.id, proj.user_id, d.visitor_name, cleanPhone(d.visitor_phone), d.message],
     );
     return ok(res, { inquiry: rows[0] }, 201);
+  }),
+);
+
+const q = (sql: string, params: unknown[] = []) => getPool().query(sql, params);
+const uuidId = z.string().uuid();
+const dayKey = () => new Date().toISOString().slice(0, 10);
+const firstName = (name: unknown) => {
+  const n = String(name ?? "").trim().split(/\s+/)[0] ?? "";
+  return n.slice(0, 40) || "Customer";
+};
+
+async function shopVendor(code: string) {
+  const id = await vendorIdForCode(code.slice(0, 80));
+  return id && /^[0-9a-f-]{36}$/i.test(id) ? id : null;
+}
+
+/** Public extras the store payload does not carry: visit count, upload dates, today's menu flag, OPD token. */
+shopsRouter.get(
+  "/:code/shelf",
+  asyncHandler(async (req, res) => {
+    await ensureVendorSchema();
+    const code = String(req.params.code ?? "").slice(0, 80);
+    const vendorId = await shopVendor(code);
+    if (!vendorId) return fail(res, 404, "Shop not found");
+    const day = dayKey();
+    const [items, visits, opd, cooking] = await Promise.all([
+      q(
+        `select id, created_at,
+                (coalesce(cta->>'today_off','') = 'true' and coalesce(cta->>'off_on','') = $2) as today_off
+           from public.shop_products
+          where user_id = $1 and coalesce(is_active, true)
+          order by sort_order nulls last, created_at desc`,
+        [vendorId, day],
+      ),
+      q(`select count(*)::int n from public.shop_visits where code = $1`, [code]),
+      q(
+        `select count(*)::int n from public.shop_orders
+          where vendor_id = $1 and created_at >= date_trunc('day', now()) and coalesce(note, '') like 'appointment%'`,
+        [vendorId],
+      ),
+      q(
+        `select items from public.shop_orders
+          where vendor_id = $1 and created_at >= date_trunc('day', now())
+            and coalesce(status, '') in ('new', 'cook')`,
+        [vendorId],
+      ),
+    ]);
+    const tally = new Map<string, number>();
+    for (const row of cooking.rows) {
+      const list = Array.isArray(row.items) ? row.items : [];
+      for (const raw of list) {
+        if (!raw || typeof raw !== "object") continue;
+        const name = String((raw as { name?: unknown }).name ?? "").trim().slice(0, 80);
+        const qty = Math.max(1, Math.min(99, Number((raw as { qty?: unknown }).qty ?? 1) || 1));
+        if (name) tally.set(name, (tally.get(name) ?? 0) + qty);
+      }
+    }
+    const today = Number(opd.rows[0]?.n ?? 0);
+    return ok(res, {
+      visits: Number(visits.rows[0]?.n ?? 0),
+      opd: { today, next: today + 1 },
+      slip: [...tally.entries()].map(([name, qty]) => ({ name, qty })),
+      items: items.rows.map((r) => ({
+        id: r.id,
+        created_at: r.created_at,
+        today_off: r.today_off === true,
+      })),
+    });
+  }),
+);
+
+/** Owner kitchen slip and delivery route for today. Names are shortened; phones are not returned. */
+shopsRouter.get(
+  "/:code/desk",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    await ensureVendorSchema();
+    const code = String(req.params.code ?? "").slice(0, 80);
+    const vendorId = await shopVendor(code);
+    if (!vendorId || vendorId !== req.userId) return fail(res, 403, "Only this shop can open the kitchen");
+    const { rows } = await q(
+      `select id, status, items, total_inr, visitor_name, address, note, created_at
+         from public.shop_orders
+        where vendor_id = $1 and created_at >= date_trunc('day', now())
+          and coalesce(status, '') not in ('cancelled', 'inquiry')
+        order by created_at asc
+        limit 40`,
+      [vendorId],
+    );
+    return ok(res, {
+      orders: rows.map((r) => ({
+        id: r.id,
+        status: r.status,
+        items: Array.isArray(r.items) ? r.items : [],
+        total_inr: Number(r.total_inr ?? 0),
+        name: firstName(r.visitor_name),
+        address: r.address ? String(r.address).slice(0, 180) : "",
+        note: r.note ? String(r.note).slice(0, 180) : "",
+        created_at: r.created_at,
+      })),
+    });
+  }),
+);
+
+shopsRouter.patch(
+  "/:code/menu",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    await ensureVendorSchema();
+    const code = String(req.params.code ?? "").slice(0, 80);
+    const parsed = z.object({ product_id: uuidId, today_off: z.boolean() }).safeParse(req.body ?? {});
+    if (!parsed.success) return zodFail(res, parsed.error);
+    const vendorId = await shopVendor(code);
+    if (!vendorId || vendorId !== req.userId) return fail(res, 403, "Only this shop can change today's menu");
+    const { rows } = await q(
+      `update public.shop_products
+          set cta = coalesce(cta, '{}'::jsonb) || jsonb_build_object('today_off', $3::boolean, 'off_on', $4::text),
+              updated_at = now()
+        where id = $1 and user_id = $2
+        returning id`,
+      [parsed.data.product_id, vendorId, parsed.data.today_off, dayKey()],
+    );
+    if (!rows[0]) return fail(res, 404, "Item not found");
+    return ok(res, { id: rows[0].id, today_off: parsed.data.today_off });
+  }),
+);
+
+const step: Record<string, string> = { new: "cook", cook: "out", out: "done" };
+
+shopsRouter.patch(
+  "/:code/orders/:orderId",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    await ensureVendorSchema();
+    const code = String(req.params.code ?? "").slice(0, 80);
+    const orderId = uuidId.safeParse(req.params.orderId);
+    if (!orderId.success) return fail(res, 400, "Invalid order");
+    const parsed = z.object({ status: z.enum(["cook", "out", "done"]) }).safeParse(req.body ?? {});
+    if (!parsed.success) return zodFail(res, parsed.error);
+    const vendorId = await shopVendor(code);
+    if (!vendorId || vendorId !== req.userId) return fail(res, 403, "Only this shop can update the order");
+    const cur = await q(`select status from public.shop_orders where id = $1 and vendor_id = $2`, [orderId.data, vendorId]);
+    const now = String(cur.rows[0]?.status ?? "");
+    if (!cur.rows[0]) return fail(res, 404, "Order not found");
+    if (step[now] !== parsed.data.status) return fail(res, 409, "This order has already moved on");
+    const { rows } = await q(
+      `update public.shop_orders set status = $3, updated_at = now() where id = $1 and vendor_id = $2 returning id, status`,
+      [orderId.data, vendorId, parsed.data.status],
+    );
+    return ok(res, { order: rows[0] });
+  }),
+);
+
+shopsRouter.post(
+  "/:code/bookings",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    await ensureVendorSchema();
+    const code = String(req.params.code ?? "").slice(0, 80);
+    const parsed = z
+      .object({
+        kind: z.enum(["appointment", "trial", "join", "service"]),
+        slot: z.string().trim().min(2).max(80),
+        mode: z.string().trim().max(40).optional(),
+        note: z.string().trim().max(400).optional(),
+        address: z.string().trim().max(200).optional(),
+        visitor_name: z.string().trim().min(2).max(80),
+        visitor_phone: VisitorPhone,
+        product_id: uuidId.optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) return zodFail(res, parsed.error);
+    const vendorId = await shopVendor(code);
+    if (!vendorId) return fail(res, 404, "Shop not found");
+    if (vendorId === req.userId) return fail(res, 400, "You cannot book your own shop");
+    const d = parsed.data;
+    let item: Record<string, unknown> | null = null;
+    if (d.product_id) {
+      const { rows } = await q(
+        `select id, name, price from public.shop_products where id = $1 and user_id = $2 and coalesce(is_active, true)`,
+        [d.product_id, vendorId],
+      );
+      if (!rows[0]) return fail(res, 404, "This item is no longer available");
+      item = { id: rows[0].id, name: rows[0].name, price: Number(rows[0].price ?? 0), qty: 1 };
+    }
+    const note = [d.kind, d.mode, d.slot, d.note].filter(Boolean).join(" · ").slice(0, 500);
+    const total = item ? Number(item.price ?? 0) : 0;
+    const { rows } = await q(
+      `insert into public.shop_orders
+         (code, vendor_id, customer_id, visitor_name, visitor_phone, address, note, items, total_inr, status)
+       values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, 'new')
+       returning id, status, created_at`,
+      [
+        code,
+        vendorId,
+        req.userId,
+        d.visitor_name,
+        cleanPhone(d.visitor_phone),
+        d.address ?? null,
+        note,
+        JSON.stringify(item ? [item] : []),
+        total,
+      ],
+    );
+    const id = String(rows[0].id);
+    return ok(res, { id, token: id.replace(/-/g, "").slice(-4).toUpperCase(), status: rows[0].status }, 201);
   }),
 );

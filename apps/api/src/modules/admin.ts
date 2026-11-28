@@ -9,6 +9,7 @@ import { seedSmsGateways } from "../lib/seed-admin.js";
 import { getPool } from "../lib/pg-client.js";
 import { approveDeskItem, assignTask, createStaffTicket, decideWithdrawal, grantStaff, issueQrStock, listPendingDesk, listQrRequests, listStaffWithdrawals, reviewTask } from "../lib/staff-ops.js";
 import { settle } from "../lib/payments.js";
+import { checkGateway, decideRefund, financeSummary, listRefunds, rejectDeskItem, rejectOffer, sendBroadcast } from "../lib/admin-ops.js";
 import { FcmConfigSchema, getFcmStatus, pushToUser, saveFcmConfig } from "../lib/push.js";
 import {
   ADMIN_CRUD_TABLES,
@@ -649,5 +650,73 @@ adminRouter.post(
     );
     if (!rows[0]) return fail(res, 409, "Request is not pending");
     return ok(res, { rejected: id.data });
+  }),
+);
+
+adminRouter.post(
+  "/broadcast/send",
+  asyncHandler(async (req, res) => {
+    const parsed = z
+      .object({
+        title: z.string().trim().min(2).max(120),
+        message: z.string().trim().min(2).max(500),
+        audience: z.enum(["customers", "vendors", "staff"]),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return zodFail(res, parsed.error);
+    const result = await sendBroadcast({ ...parsed.data, actorId: req.userId });
+    if (!result.ok) return fail(res, 400, result.error);
+    return ok(res, result);
+  }),
+);
+
+adminRouter.get(
+  "/finance/summary",
+  asyncHandler(async (_req, res) => ok(res, await financeSummary())),
+);
+
+adminRouter.get(
+  "/refunds",
+  asyncHandler(async (_req, res) => ok(res, { refunds: await listRefunds() })),
+);
+
+adminRouter.post(
+  "/refunds/:id",
+  asyncHandler(async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    const parsed = z.object({ action: z.enum(["approve", "reject"]), reason: z.string().trim().max(300).optional() }).safeParse(req.body);
+    if (!id.success || !parsed.success) return fail(res, 400, "Invalid refund");
+    const result = await decideRefund(id.data, parsed.data.action, parsed.data.reason ?? "", req.userId);
+    return result.ok ? ok(res, result) : fail(res, 409, result.error);
+  }),
+);
+
+adminRouter.post(
+  "/offers/:id/reject",
+  asyncHandler(async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) return fail(res, 400, "Invalid offer");
+    const result = await rejectOffer(id.data, req.userId);
+    return result.ok ? ok(res, result) : fail(res, 404, result.error);
+  }),
+);
+
+adminRouter.post(
+  "/staff/desk/:id/reject",
+  asyncHandler(async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) return fail(res, 400, "Invalid item");
+    const result = await rejectDeskItem(id.data);
+    return result.ok ? ok(res, result) : fail(res, 409, result.error);
+  }),
+);
+
+adminRouter.post(
+  "/gateways/check",
+  asyncHandler(async (req, res) => {
+    const parsed = z.object({ table: z.string().min(1).max(80), id: z.string().uuid() }).safeParse(req.body);
+    if (!parsed.success) return zodFail(res, parsed.error);
+    const result = await checkGateway(parsed.data.table, parsed.data.id);
+    return result.ok ? ok(res, result) : fail(res, 400, result.error);
   }),
 );

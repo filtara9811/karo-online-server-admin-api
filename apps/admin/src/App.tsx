@@ -54,6 +54,16 @@ import FeedbackPage from "@/pages/FeedbackPage";
 import ProfilePage from "@/pages/ProfilePage";
 import SubscriptionPage from "@/pages/SubscriptionPage";
 import ScanInsightsPage from "@/pages/ScanInsightsPage";
+import DataCenterDesk from "@/pages/desks/DataCenterDesk";
+import OrdersDesk from "@/pages/desks/OrdersDesk";
+import AdsDesk from "@/pages/desks/AdsDesk";
+import ApiHubDesk from "@/pages/desks/ApiHubDesk";
+import BroadcastDesk from "@/pages/desks/BroadcastDesk";
+import HealthDesk from "@/pages/desks/HealthDesk";
+import OnboardingDesk from "@/pages/desks/OnboardingDesk";
+import PayoutsDesk from "@/pages/desks/PayoutsDesk";
+import StaffMapDesk from "@/pages/desks/StaffMapDesk";
+import StickerDesk from "@/pages/desks/StickerDesk";
 
 export default function App() {
   return (
@@ -62,6 +72,16 @@ export default function App() {
       <Route path="/reset-password" element={<ResetPasswordPage />} />
       <Route element={<AdminLayout />}>
         <Route path="/" element={<DashboardPage />} />
+        <Route path="/data" element={<DataCenterDesk />} />
+        <Route path="/orders" element={<OrdersDesk />} />
+        <Route path="/payouts" element={<PayoutsDesk />} />
+        <Route path="/ads" element={<AdsDesk />} />
+        <Route path="/broadcast" element={<BroadcastDesk />} />
+        <Route path="/stickers" element={<StickerDesk />} />
+        <Route path="/api-hub" element={<ApiHubDesk />} />
+        <Route path="/health" element={<HealthDesk />} />
+        <Route path="/staff-onboarding" element={<OnboardingDesk />} />
+        <Route path="/staff-map" element={<StaffMapDesk />} />
         <Route path="/leads" element={<LeadsPage />} />
         <Route path="/one-qr" element={<OneQrPage />} />
         <Route path="/qr-assets" element={<QrAssetsPage />} />

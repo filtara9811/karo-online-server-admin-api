@@ -14,20 +14,15 @@ const ThemeCtx = createContext<Ctx>({
 });
 
 if (typeof document !== "undefined") {
-  const saved = window.localStorage.getItem(KEY);
-  document.documentElement.dataset.theme = saved === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = "light";
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setThemeState] = useState<AdminTheme>(() => {
-    if (typeof window === "undefined") return "dark";
-    const saved = window.localStorage.getItem(KEY);
-    return saved === "light" || saved === "dark" ? saved : "dark";
-  });
+  const [theme, setThemeState] = useState<AdminTheme>("light");
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    window.localStorage.setItem(KEY, theme);
+    document.documentElement.dataset.theme = "light";
+    window.localStorage.setItem(KEY, "light");
   }, [theme]);
 
   const value = useMemo<Ctx>(

@@ -116,7 +116,14 @@ const ProductSchema = z.object({
   is_active: z.boolean().optional(),
   sort_order: z.number().int().optional(),
   variations: z
-    .array(z.object({ label: z.string().trim().min(1).max(60), price: z.number().min(0).max(100_000_000), image: optStr(1000) }))
+    .array(
+      z.object({
+        label: z.string().trim().min(1).max(60),
+        price: z.number().min(0).max(100_000_000),
+        image: optStr(1000),
+        stock: z.number().min(0).max(10_000_000).optional(),
+      }),
+    )
     .max(30)
     .optional(),
   bulk_tiers: z.array(z.object({ min_qty: z.number().min(1).max(1_000_000), price: z.number().min(0).max(100_000_000) })).max(10).optional(),
@@ -332,6 +339,168 @@ vendorShopRouter.delete(
   }),
 );
 
+// ── Scan, recommendations, bill list (home hold strip) ──────────────────────
+
+const BILL_STATUSES = new Set(["paid", "unpaid", "held", "cancelled"]);
+
+function takeLimit(raw: unknown, fallback = 12, max = 50) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(1, Math.trunc(n)));
+}
+
+/** Bills for this vendor only. Phone is returned so a held bill can be resumed; callers must not log it. */
+vendorShopRouter.get(
+  "/bills",
+  guard(async (req, res) => {
+    const uid = req.userId!;
+    await requireVendor(uid);
+    const status = typeof req.query.status === "string" && BILL_STATUSES.has(req.query.status) ? req.query.status : null;
+    const limit = takeLimit(req.query.limit, 12, 50);
+    const { rows } = await q(
+      `select id, number, customer_name, customer_phone, customer_gst, customer_address, items,
+              subtotal, discount, discount_label, tax, tax_label, delivery, total, pay_mode, status,
+              order_id, note, created_at, updated_at
+         from public.shop_invoices
+        where vendor_id = $1 and ($2::text is null or status = $2)
+        order by created_at desc
+        limit $3`,
+      [uid, status, limit],
+    );
+    const bills = rows.map((r) => ({ ...r, total_inr: Number(r.total) || 0 }));
+    return ok(res, { bills });
+  }),
+);
+
+vendorShopRouter.get(
+  "/recommended",
+  guard(async (req, res) => {
+    const uid = req.userId!;
+    await requireVendor(uid);
+    const { rows } = await q(
+      `select p.*, coalesce(s.n, 0)::int as sold_count
+         from public.shop_products p
+         left join (
+           select item->>'product_id' as pid, count(*)::int as n
+             from public.shop_invoices i
+             cross join lateral jsonb_array_elements(
+               case when jsonb_typeof(i.items) = 'array' then i.items else '[]'::jsonb end
+             ) item
+            where i.vendor_id = $1 and i.status in ('paid', 'unpaid')
+            group by 1
+         ) s on s.pid = p.id::text
+        where p.user_id = $1 and p.is_active is distinct from false
+        order by coalesce(s.n, 0) desc, p.sort_order, p.created_at desc
+        limit 12`,
+      [uid],
+    );
+    return ok(res, { products: rows });
+  }),
+);
+
+vendorShopRouter.get(
+  "/scan",
+  guard(async (req, res) => {
+    const uid = req.userId!;
+    await requireVendor(uid);
+    const parsed = z.object({ code: z.string().trim().min(1).max(80) }).safeParse({ code: req.query.code });
+    if (!parsed.success) return zodFail(res, parsed.error);
+    const raw = parsed.data.code;
+    const pipe = raw.lastIndexOf("|");
+    const base = pipe > 0 ? raw.slice(0, pipe) : raw;
+    const variation = pipe > 0 ? raw.slice(pipe + 1).trim() : null;
+    const prefix = (base.toUpperCase().startsWith("K") ? base.slice(1) : base).slice(0, 8).toUpperCase();
+    const { rows } = await q(
+      `select * from public.shop_products
+        where user_id = $1
+          and (
+            lower(coalesce(sku, '')) = lower($2)
+            or id::text = $2
+            or ($3 <> '' and upper(left(replace(id::text, '-', ''), 8)) = $3 and upper(left($2, 1)) = 'K')
+          )
+        order by case
+          when lower(coalesce(sku, '')) = lower($2) then 0
+          when id::text = $2 then 1
+          else 2
+        end
+        limit 1`,
+      [uid, base, prefix],
+    );
+    if (!rows[0]) return fail(res, 404, "Is code ka product is dukaan mein nahi");
+    return ok(res, { product: rows[0], variation: variation || null });
+  }),
+);
+
+/** Past bills for one of this vendor's customers. The response does not include the phone. */
+vendorShopRouter.get(
+  "/customers/history",
+  guard(async (req, res) => {
+    const uid = req.userId!;
+    await requireVendor(uid);
+    const phoneRaw = typeof req.query.phone === "string" ? req.query.phone.replace(/\D/g, "").slice(-10) : "";
+    const phone = phoneRaw.length === 10 ? phoneRaw : null;
+    const nameRaw = typeof req.query.name === "string" ? req.query.name.trim().slice(0, 120) : "";
+    const name = !phone && nameRaw.length >= 2 ? `%${nameRaw.replace(/[%_]/g, "")}%` : null;
+    if (!phone && !name) return fail(res, 400, "Enter a name or a 10-digit phone");
+    const { rows } = await q(
+      `select id, number, customer_name, items, total::float as total, status, pay_mode, created_at
+         from public.shop_invoices
+        where vendor_id = $1
+          and (
+            ($2::text is not null and right(regexp_replace(coalesce(customer_phone, ''), '[^0-9]', '', 'g'), 10) = $2)
+            or ($3::text is not null and customer_name ilike $3)
+          )
+        order by created_at desc
+        limit 20`,
+      [uid, phone, name],
+    );
+    const due = rows.filter((r) => r.status === "unpaid").reduce((s, r) => s + Number(r.total || 0), 0);
+    const bills = rows.map((r) => ({
+      id: r.id,
+      number: r.number,
+      customer_name: r.customer_name,
+      total: Number(r.total) || 0,
+      status: r.status,
+      pay_mode: r.pay_mode,
+      created_at: r.created_at,
+      items: Array.isArray(r.items)
+        ? r.items.map((i: { name?: string; qty?: number; variation?: string; amount?: number }) => ({
+            name: i?.name ?? "",
+            qty: i?.qty ?? 0,
+            variation: i?.variation ?? null,
+            amount: i?.amount ?? null,
+          }))
+        : [],
+    }));
+    return ok(res, { customer_name: rows[0]?.customer_name ?? null, due: money(due), bills });
+  }),
+);
+
+/** POS invoices paid or waiting by UPI. No UPI id and no phone in the payload. */
+vendorShopRouter.get(
+  "/upi-payments",
+  guard(async (req, res) => {
+    const uid = req.userId!;
+    await requireVendor(uid);
+    const { rows } = await q(
+      `select id, number, customer_name, total::float as total, status, pay_mode, created_at
+         from public.shop_invoices
+        where vendor_id = $1 and pay_mode = 'upi' and status in ('paid', 'unpaid')
+        order by created_at desc
+        limit 100`,
+      [uid],
+    );
+    let received = 0;
+    let pending = 0;
+    for (const r of rows) {
+      const t = Number(r.total) || 0;
+      if (r.status === "paid") received += t;
+      else if (r.status === "unpaid") pending += t;
+    }
+    return ok(res, { payments: rows, received: money(received), pending: money(pending), count: rows.length });
+  }),
+);
+
 // ── Invoices (point of sale) ────────────────────────────────────────────────
 
 const InvoiceSchema = z.object({
@@ -491,6 +660,55 @@ vendorShopRouter.post(
       return row;
     });
     return ok(res, { invoice }, 201);
+  }),
+);
+
+/** Updates a held bill (items, GST, discount, delivery, customer) without moving stock. */
+vendorShopRouter.patch(
+  "/invoices/:id",
+  guard(async (req, res) => {
+    const uid = req.userId!;
+    const id = uuid.safeParse(req.params.id);
+    if (!id.success) return fail(res, 400, "Invalid invoice id");
+    const parsed = InvoiceSchema.safeParse(req.body);
+    if (!parsed.success) return zodFail(res, parsed.error);
+    const inv = parsed.data;
+    if (inv.status && inv.status !== "held") return fail(res, 409, "Only a held bill can be edited here");
+    const t = computeTotals(inv);
+    const invoice = await withTx(async (db) => {
+      await db.query(`select pg_advisory_xact_lock(hashtext($1))`, [`invoice:${uid}`]);
+      const cur = (await db.query(`select status from public.shop_invoices where id = $1 and vendor_id = $2 for update`, [id.data, uid])).rows[0];
+      if (!cur) throw new HttpError(404, "Invoice not found");
+      if (cur.status !== "held") throw new HttpError(409, "Only a held bill can be edited");
+      const { rows } = await db.query(
+        `update public.shop_invoices set
+           customer_name = $3, customer_phone = $4, customer_gst = $5, customer_address = $6,
+           items = $7::jsonb, subtotal = $8, discount = $9, discount_label = $10,
+           tax = $11, tax_label = $12, delivery = $13, total = $14, pay_mode = $15, note = $16, updated_at = now()
+         where id = $1 and vendor_id = $2
+         returning *`,
+        [
+          id.data,
+          uid,
+          inv.customer_name ?? null,
+          inv.customer_phone || null,
+          inv.customer_gst ?? null,
+          inv.customer_address ?? null,
+          JSON.stringify(t.items),
+          t.subtotal,
+          t.discount,
+          t.discount_label,
+          t.tax,
+          t.tax_label,
+          inv.delivery,
+          t.total,
+          inv.pay_mode,
+          inv.note ?? null,
+        ],
+      );
+      return rows[0];
+    });
+    return ok(res, { invoice });
   }),
 );
 

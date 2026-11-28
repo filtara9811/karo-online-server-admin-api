@@ -36,5 +36,41 @@ export async function requireAdmin(req: Request, res: Response, next: NextFuncti
     fail(res, 403, "Not authorized");
     return;
   }
+  if (roles.some((role) => role === "super_admin" || role === "admin")) {
+    next();
+    return;
+  }
+  const allowed = await limitedRoleAllowed(roles, req.path);
+  if (!allowed) {
+    fail(res, 403, "Is role ko yeh screen ki permission nahi hai");
+    return;
+  }
   next();
+}
+
+function moduleFor(path: string) {
+  const value = path.toLowerCase();
+  if (value.includes("/broadcast")) return "Broadcast";
+  if (value.includes("/offers") || value.includes("/gateways")) return "Ads approve";
+  if (value.includes("/wallet") || value.includes("/finance") || value.includes("/refunds")) return "Payouts";
+  if (value.includes("/orders") || value.includes("/leads")) return "Orders / Refund";
+  if (value.includes("/customers")) return "Customers";
+  if (value.includes("/vendors") || value.includes("/users/")) return "Vendors approve";
+  if (value.includes("/staff")) return "Staff & Roles";
+  if (value.includes("/stats")) return "Dashboard";
+  return null;
+}
+
+async function limitedRoleAllowed(roles: string[], path: string) {
+  const moduleName = moduleFor(path);
+  if (!moduleName) return true;
+  const sb = tryServiceRole();
+  if (!sb) return true;
+  const { data } = await sb.from("app_settings").select("value").eq("key", "staff_permissions").maybeSingle();
+  const value = data?.value;
+  if (!value || typeof value !== "object") return true;
+  const cells = (value as { cells?: Record<string, Record<string, boolean>> }).cells;
+  const line = cells?.[moduleName];
+  if (!line) return true;
+  return roles.some((role) => line[role] !== false);
 }

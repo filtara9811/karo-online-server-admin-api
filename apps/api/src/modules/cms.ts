@@ -15,7 +15,7 @@ import {
 
 export const cmsRouter = Router();
 
-const PUBLIC_SETTINGS = ["welcome_video", "vendor_onboarding_video", "social_links", "auth_bg_video"];
+const PUBLIC_SETTINGS = ["welcome_video", "vendor_onboarding_video", "social_links", "auth_bg_video", "join_roles"];
 
 cmsRouter.get(
   "/settings",
@@ -24,6 +24,37 @@ cmsRouter.get(
     const keys = asked.length ? asked : PUBLIC_SETTINGS;
     const { rows } = await getPool().query(`select key, value from public.app_settings where key = any($1::text[])`, [keys]);
     return ok(res, { settings: Object.fromEntries(rows.map((r) => [r.key, r.value])) });
+  }),
+);
+
+cmsRouter.get(
+  "/client-rules",
+  asyncHandler(async (_req, res) => {
+    const { rows } = await getPool().query(
+      `select key, value from public.app_settings where key = any($1::text[])`,
+      [["platform_rules", "join_roles"]],
+    );
+    const byKey = Object.fromEntries(rows.map((row) => [String(row.key), row.value]));
+    const rawRules = byKey.platform_rules;
+    let rules: Record<string, unknown> = {};
+    if (rawRules && typeof rawRules === "object") rules = rawRules as Record<string, unknown>;
+    else if (typeof rawRules === "string") {
+      try {
+        const parsed = JSON.parse(rawRules) as unknown;
+        if (parsed && typeof parsed === "object") rules = parsed as Record<string, unknown>;
+      } catch {
+        rules = {};
+      }
+    }
+    return ok(res, {
+      maintenance: rules.maintenance === true,
+      force_update: rules.force_update === true,
+      cash_on_delivery: rules.cash_on_delivery !== false,
+      floating_bubble: rules.floating_bubble === true,
+      qr_scan_offer: typeof rules.qr_scan_offer === "string" ? rules.qr_scan_offer : "",
+      lead_coins: typeof rules.lead_coins === "string" ? rules.lead_coins : "",
+      join_roles: byKey.join_roles ?? null,
+    });
   }),
 );
 

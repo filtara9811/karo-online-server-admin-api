@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { asyncHandler, fail, ok, zodFail } from "../lib/respond.js";
+import { getPool } from "../lib/pg-client.js";
 import { requireAuth } from "../middleware/auth.js";
 import {
   CashfreeVerifySchema,
@@ -44,6 +45,29 @@ paymentsRouter.post(
 );
 
 paymentsRouter.use(requireAuth);
+
+/** This vendor's POS bills taken on UPI. Does not return or log a UPI id or a customer phone. */
+paymentsRouter.get(
+  "/pos-upi",
+  asyncHandler(async (req, res) => {
+    const { rows } = await getPool().query(
+      `select id, number, customer_name, total::float as total, status, pay_mode, created_at
+         from public.shop_invoices
+        where vendor_id = $1 and pay_mode = 'upi' and status in ('paid', 'unpaid')
+        order by created_at desc
+        limit 100`,
+      [req.userId],
+    );
+    let received = 0;
+    let pending = 0;
+    for (const r of rows) {
+      const t = Number(r.total) || 0;
+      if (r.status === "paid") received += t;
+      else if (r.status === "unpaid") pending += t;
+    }
+    return ok(res, { payments: rows, received, pending, count: rows.length });
+  }),
+);
 
 paymentsRouter.get(
   "/options",

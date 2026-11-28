@@ -60,6 +60,10 @@ function maskPhone(phone: unknown) {
   return `${s.slice(0, 2)}${"•".repeat(Math.max(0, s.length - 4))}${s.slice(-2)}`;
 }
 
+/** Lead Bazar shows a lead until this many vendors have accepted. The next accept is refused. */
+const LEAD_BAZAR_CAP = 5;
+const LEAD_BAZAR_FULL = "Is lead ko 5 vendor le chuke hain. Ab ye accept nahi ho sakti.";
+
 function shapeLead(row: Record<string, any>, vendorId: string, origin?: { lat?: number | null; lng?: number | null }) {
   const accepted = ((row.accepted_vendor_ids ?? []) as string[]).includes(vendorId);
   let distance_km: number | null = null;
@@ -70,9 +74,23 @@ function shapeLead(row: Record<string, any>, vendorId: string, origin?: { lat?: 
     const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(origin.lat)) * Math.cos(toRad(row.lat)) * Math.sin(dLng / 2) ** 2;
     distance_km = Math.round(6371 * 2 * Math.asin(Math.sqrt(a)) * 10) / 10;
   }
+  const images = Array.isArray(row.images) ? row.images : [];
+  const imageUrl = (u: unknown) => typeof u === "string" && (u.startsWith("/") || /^https?:\/\//i.test(u));
+  const productImage = images.find(imageUrl) || (imageUrl(row.category_image) ? row.category_image : null);
+  const created = row.created_at ? new Date(row.created_at) : null;
+  const expiresAt =
+    created && !Number.isNaN(created.getTime()) ? new Date(created.getTime() + 30 * 60 * 1000).toISOString() : null;
+  const acceptedCount = Math.max(
+    Number(row.accepted_count ?? 0) || 0,
+    Array.isArray(row.accepted_vendor_ids) ? row.accepted_vendor_ids.length : 0,
+  );
   return {
     ...row,
     accepted_by_me: accepted,
+    accepted_count: acceptedCount,
+    bazar_cap: LEAD_BAZAR_CAP,
+    product_image: productImage,
+    expires_at: expiresAt,
     customer_phone: accepted ? row.customer_phone : maskPhone(row.customer_phone),
     address: accepted ? row.address : row.address ? String(row.address).split(",").slice(-2).join(",").trim() : null,
     lat: accepted || row.lat == null ? row.lat : Math.round(Number(row.lat) * 100) / 100,
@@ -390,16 +408,68 @@ const ACCEPT_MESSAGES: Record<string, string> = {
   not_found: "Lead not found",
   own_lead: "You cannot accept your own request",
   closed: "This lead is closed",
-  full: "All vendor slots for this lead are taken",
+  full: LEAD_BAZAR_FULL,
   insufficient_coins: "LeadX coins low. Buy coins to accept this lead.",
   not_a_vendor: "Complete vendor registration first",
 };
 
+async function leadTake(leadId: string, vendorId: string) {
+  const { rows } = await q(
+    `select greatest(coalesce(accepted_count, 0), coalesce(cardinality(accepted_vendor_ids), 0))::int as n,
+            $2::uuid = any(coalesce(accepted_vendor_ids, '{}')) as mine
+       from public.leads where id = $1`,
+    [leadId, vendorId],
+  );
+  return rows[0] as { n: number; mine: boolean } | undefined;
+}
+
+/** Lets the existing accept helper take a 5th vendor. A missing category column is ignored. */
+async function raiseBazarCap(leadId: string) {
+  await q(`update public.leads set max_slots = $2 where id = $1 and coalesce(max_slots, 0) < $2`, [leadId, LEAD_BAZAR_CAP]);
+  const client = await getPool().connect();
+  try {
+    await client.query("begin");
+    await client.query("savepoint cat_cap");
+    try {
+      await client.query(
+        `update public.categories c
+            set max_vendors_per_lead = $2
+           from public.leads l
+          where l.id = $1::uuid and c.id = l.sub_category_id
+            and c.max_vendors_per_lead is not null
+            and c.max_vendors_per_lead < $2`,
+        [leadId, LEAD_BAZAR_CAP],
+      );
+      await client.query("release savepoint cat_cap");
+    } catch {
+      await client.query("rollback to savepoint cat_cap");
+    }
+    await client.query("commit");
+  } catch {
+    await client.query("rollback").catch(() => undefined);
+  } finally {
+    client.release();
+  }
+}
+
 async function acceptHandler(req: import("express").Request, res: import("express").Response) {
   const id = uuid.safeParse(req.params.id);
   if (!id.success) return fail(res, 400, "Invalid lead id");
+  await requireVendor(req.userId!);
+  const take = await leadTake(id.data, req.userId!);
+  if (take && !take.mine && Number(take.n) >= LEAD_BAZAR_CAP) {
+    return fail(res, 409, LEAD_BAZAR_FULL, { reason: "full", accepted_count: Number(take.n), cap: LEAD_BAZAR_CAP });
+  }
+  if (!take?.mine) await raiseBazarCap(id.data);
   const result = await acceptLeadForVendor(id.data, req.userId!);
-  if (!result.ok) return fail(res, result.reason === "insufficient_coins" ? 402 : 409, ACCEPT_MESSAGES[result.reason], result);
+  if (!result.ok) {
+    const again = result.reason === "full" ? await leadTake(id.data, req.userId!) : undefined;
+    const message =
+      result.reason === "full" && again && Number(again.n) < LEAD_BAZAR_CAP
+        ? "All vendor slots for this lead are taken"
+        : ACCEPT_MESSAGES[result.reason];
+    return fail(res, result.reason === "insufficient_coins" ? 402 : result.reason === "not_found" ? 404 : 409, message, result);
+  }
   return ok(res, result);
 }
 
@@ -506,7 +576,7 @@ vendorRouter.get(
          from public.leads l left join public.categories c on c.id = l.sub_category_id
         where coalesce(l.is_marketplace, false)
           and l.status in ('placed', 'accepted')
-          and coalesce(l.accepted_count, 0) < coalesce(c.max_vendors_per_lead, l.max_slots, 3)
+          and greatest(coalesce(l.accepted_count, 0), coalesce(cardinality(l.accepted_vendor_ids), 0)) < 5
           and l.created_at > now() - interval '7 days'
           and l.customer_id is distinct from $1
           and not exists (select 1 from public.lead_notifications n where n.lead_id = l.id and n.vendor_id = $1 and n.status <> 'pending')
@@ -516,6 +586,37 @@ vendorRouter.get(
       [req.userId, olat ?? null, olng ?? null],
     );
     return ok(res, { leads: rows.map((r) => shapeLead(r, req.userId!, { lat: olat, lng: olng })) });
+  }),
+);
+
+// Draft shop rows for items the seller ticked on join. Product create lives in vendor-shop.ts,
+// which this route does not modify. Inactive rows stay drafts until the seller publishes them.
+const DraftItemSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  price: z.number().finite().min(0).max(100_000_000).optional(),
+  category: z.string().trim().max(80).optional(),
+});
+
+vendorRouter.post(
+  "/draft-products",
+  guard(async (req, res) => {
+    await requireVendor(req.userId!);
+    const parsed = z.object({ items: z.array(DraftItemSchema).min(1).max(40) }).safeParse(req.body);
+    if (!parsed.success) return zodFail(res, parsed.error);
+    const products = [];
+    for (const item of parsed.data.items) {
+      const { rows } = await q(
+        `insert into public.shop_products (user_id, name, price, category, stock, is_active, badge, description)
+         select $1, $2, $3, $4, 0, false, 'Draft', 'Draft from join'
+          where not exists (
+            select 1 from public.shop_products p where p.user_id = $1 and lower(p.name) = lower($2)
+          )
+         returning id, name, price, category, is_active`,
+        [req.userId, item.name, item.price ?? 0, item.category ?? null],
+      );
+      if (rows[0]) products.push(rows[0]);
+    }
+    return ok(res, { products }, 201);
   }),
 );
 

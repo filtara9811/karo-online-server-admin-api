@@ -3,6 +3,7 @@ import { z } from "zod";
 import { asyncHandler, fail, ok, zodFail } from "../lib/respond.js";
 import { requireAuth } from "../middleware/auth.js";
 import { tryServiceRole } from "../lib/supabase.js";
+import { getPool } from "../lib/pg-client.js";
 import { listKyc, submitKyc } from "../lib/kyc.js";
 
 export const meRouter = Router();
@@ -148,6 +149,20 @@ meRouter.post(
   asyncHandler(async (req, res) => {
     const r = await submitKyc(req.userId!, "customer", req.body);
     if (!r.ok) return r.zod ? zodFail(res, r.zod) : fail(res, r.status, r.message, r.code ? { code: r.code } : undefined);
+    const body = req.body && typeof req.body === "object" ? (req.body as { check_type?: string; payload?: { type?: unknown } }) : null;
+    const accountType = z.enum(["Savings", "Current", "Other"]).safeParse(body?.check_type === "bank" ? body?.payload?.type : undefined);
+    if (accountType.success && r.check.id) {
+      await getPool().query(
+        `update public.kyc_verifications
+            set request_payload = coalesce(request_payload, '{}'::jsonb) || jsonb_build_object('type', $2::text)
+          where id = $1 and user_id = $3 and check_type = 'bank'`,
+        [r.check.id, accountType.data, req.userId],
+      );
+      const prev = r.check.request_payload;
+      const payload = prev && typeof prev === "object" ? { ...(prev as Record<string, unknown>) } : {};
+      payload.type = accountType.data;
+      r.check = { ...r.check, request_payload: payload };
+    }
     return ok(res, { check: r.check }, 201);
   }),
 );

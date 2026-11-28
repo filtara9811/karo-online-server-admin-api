@@ -1,28 +1,112 @@
-import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { Shield, Loader2, ShieldCheck, Search, RefreshCw } from "lucide-react";
-import { apiFetch, asList, bool, str } from "@/lib/api";
+import { useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { apiFetch, asList, asRecord, bool, str } from "@/lib/api";
 import { ErrorBanner } from "@/components/admin/ErrorBanner";
-import { GoldButton, GoldCard, PageHeader } from "@/components/admin/AdminLayout";
+import {
+  Banner,
+  Btn,
+  Chip,
+  Chips,
+  DeskTable,
+  Drawer,
+  Field,
+  Kpi,
+  KpiGrid,
+  Panel,
+  Pill,
+  TextArea,
+  TextInput,
+  Toggle,
+  inr,
+  when,
+} from "@/components/admin/console-ui";
+
+const TASK_TYPES = [
+  ["onboard", "Dukaan jodein"],
+  ["kyc", "KYC"],
+  ["standee", "Standee"],
+  ["call", "Call"],
+  ["survey", "Survey"],
+  ["custom", "Custom"],
+  ["category", "Category"],
+  ["care", "Customer care"],
+  ["review", "Review"],
+] as const;
+
+const DUE = ["Aaj", "Kal", "Is hafte"] as const;
+
+const MODULES: { key: string; label: string }[] = [
+  { key: "Dashboard", label: "Dashboard" },
+  { key: "Vendors approve", label: "Vendor manzoori" },
+  { key: "Customers", label: "Customers" },
+  { key: "Orders / Refund", label: "Orders / refund" },
+  { key: "Payouts", label: "Payouts" },
+  { key: "Ads approve", label: "Ads manzoori" },
+  { key: "Broadcast", label: "Broadcast" },
+  { key: "Staff & Roles", label: "Staff aur role" },
+  { key: "Settings", label: "Settings" },
+];
+
+const CLOSED = new Set(["approved", "rejected", "done", "cancelled", "canceled", "closed"]);
+
+function maskPhone(value: unknown) {
+  let digits = str(value).replace(/\D/g, "");
+  if (digits.length > 10 && digits.startsWith("91")) digits = digits.slice(2);
+  if (digits.length < 6) return "—";
+  return `${digits.slice(0, 2)}xxx ${digits.slice(-4)}`;
+}
+
+function roleText(role: string) {
+  return role.toLowerCase() === "admin" ? "Admin" : role.replaceAll("_", " ");
+}
+
+function dutyCell(row: Record<string, unknown>) {
+  if ("on_duty" in row && row.on_duty != null && row.on_duty !== "") {
+    return <Pill tone={bool(row.on_duty) ? "ok" : "su"}>{bool(row.on_duty) ? "Duty par" : "Offline"}</Pill>;
+  }
+  if ("staff_status" in row && str(row.staff_status)) return <Pill tone="bl">{str(row.staff_status)}</Pill>;
+  if ("status" in row && str(row.status)) return <Pill tone="su">{str(row.status)}</Pill>;
+  return "—";
+}
+
+function readCells(value: Record<string, unknown>) {
+  const saved = asRecord(value.cells ?? value);
+  const next: Record<string, Record<string, boolean>> = {};
+  for (const mod of MODULES) {
+    const line = asRecord(saved[mod.key]);
+    next[mod.key] = {};
+    for (const [role, on] of Object.entries(line)) next[mod.key][role] = bool(on);
+  }
+  return next;
+}
 
 export default function StaffPage() {
+  const qc = useQueryClient();
   const [q, setQ] = useState("");
   const [phone, setPhone] = useState("");
   const [name, setName] = useState("");
   const [zone, setZone] = useState("");
   const [role, setRole] = useState("Field Sales");
-  const [taskStaff, setTaskStaff] = useState("");
+  const [drawer, setDrawer] = useState<null | "task" | "invite">(null);
+  const [taskStaff, setTaskStaff] = useState<string[]>([]);
+  const [taskType, setTaskType] = useState("onboard");
   const [taskTitle, setTaskTitle] = useState("");
   const [taskShop, setTaskShop] = useState("");
   const [taskNote, setTaskNote] = useState("");
-  const [taskType, setTaskType] = useState("onboard");
+  const [taskTarget, setTaskTarget] = useState("");
+  const [due, setDue] = useState<(typeof DUE)[number]>("Aaj");
+  const [urgent, setUrgent] = useState(false);
+  const [qrStaff, setQrStaff] = useState("");
+  const [qrCount, setQrCount] = useState("10");
+  const [ticketStaff, setTicketStaff] = useState("");
   const [ticketTitle, setTicketTitle] = useState("");
   const [ticketBody, setTicketBody] = useState("");
   const [ticketPhone, setTicketPhone] = useState("");
-  const [taskTarget, setTaskTarget] = useState("");
-  const [qrCount, setQrCount] = useState("10");
+  const [cells, setCells] = useState<Record<string, Record<string, boolean>>>({});
+  const [permReady, setPermReady] = useState(false);
   const [busy, setBusy] = useState("");
-  const [note, setNote] = useState("");
+  const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
+
   const staffQ = useQuery({
     queryKey: ["admin-staff"],
     queryFn: async () => asList(await apiFetch("/v1/admin/staff")),
@@ -47,375 +131,609 @@ export default function StaffPage() {
     queryKey: ["admin-table", "user_roles"],
     queryFn: async () => asList(await apiFetch("/v1/admin/table/user_roles")),
   });
+  const settingsQ = useQuery({
+    queryKey: ["admin-table", "app_settings"],
+    queryFn: async () => asList(await apiFetch("/v1/admin/table/app_settings")),
+  });
 
   const staff = staffQ.data ?? [];
+  const tasks = tasksQ.data ?? [];
   const roles = rolesQ.data ?? [];
-  const filtered = useMemo(() => {
-    const s = q.trim().toLowerCase();
-    if (!s) return staff;
-    return staff.filter((r) =>
-      [r.name, r.email, r.phone, r.designation, r.department]
-        .map((v) => String(v ?? "").toLowerCase())
-        .some((v) => v.includes(s)),
-    );
-  }, [staff, q]);
+  const showTarget = taskType === "onboard" || taskType === "standee" || taskType === "survey";
 
-  const grouped = useMemo(() => {
-    const map: Record<string, Record<string, unknown>[]> = {};
-    roles.forEach((r) => {
-      const uid = str(r.user_id);
-      if (!uid) return;
-      map[uid] = map[uid] ?? [];
-      map[uid].push(r);
-    });
-    return map;
+  const roleCols = useMemo(() => {
+    const found = [...new Set(roles.map((row) => str(row.role).trim()).filter(Boolean))];
+    const adminKey = found.find((item) => item.toLowerCase() === "admin") ?? "admin";
+    return [adminKey, ...found.filter((item) => item !== adminKey)];
   }, [roles]);
+  const adminKey = roleCols[0] ?? "admin";
 
-  const err = staffQ.error || rolesQ.error;
+  useEffect(() => {
+    if (!settingsQ.isSuccess || permReady) return;
+    const row = (settingsQ.data ?? []).find((item) => str(item.key) === "staff_permissions");
+    setCells(readCells(row ? asRecord(row.value) : {}));
+    setPermReady(true);
+  }, [permReady, settingsQ.data, settingsQ.isSuccess]);
+
+  const openByStaff = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const task of tasks) {
+      if (CLOSED.has(str(task.status).toLowerCase())) continue;
+      const id = str(task.staff_id);
+      if (!id) continue;
+      map.set(id, (map.get(id) ?? 0) + 1);
+    }
+    return map;
+  }, [tasks]);
+
+  const filtered = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    if (!needle) return staff;
+    return staff.filter((row) =>
+      [row.name, row.email, row.phone, row.designation, row.department, row.role_label, row.zone, row.employee_code]
+        .map((value) => str(value).toLowerCase())
+        .some((value) => value.includes(needle)),
+    );
+  }, [q, staff]);
+
+  const submitted = tasks.filter((row) => str(row.status) === "submitted");
+  const pendingPay = (withdrawalsQ.data ?? []).filter((row) => str(row.status) === "pending");
+  const err = staffQ.error || tasksQ.error || qrReqQ.error || deskQ.error || withdrawalsQ.error || rolesQ.error || settingsQ.error;
+
+  function openTask(id: string) {
+    setTaskStaff([id]);
+    setDrawer("task");
+    setNote(null);
+  }
+
+  function toggleTaskStaff(id: string) {
+    setTaskStaff((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
+  }
+
+  async function grant() {
+    setBusy("grant");
+    setNote(null);
+    try {
+      const data = await apiFetch<{ staff?: { employee_code?: string; name?: string } }>("/v1/admin/staff/grant", {
+        method: "POST",
+        body: JSON.stringify({ phone, name, zone, role_label: role }),
+      });
+      setNote({
+        tone: "ok",
+        text: `Staff profile ban gaya${data.staff?.employee_code ? ` · ${data.staff.employee_code}` : ""}`,
+      });
+      setPhone("");
+      setDrawer(null);
+      await qc.invalidateQueries({ queryKey: ["admin-staff"] });
+    } catch (err) {
+      setNote({ tone: "bad", text: err instanceof Error ? err.message : "Staff grant nahi hua" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function sendTasks() {
+    const clean = taskTitle.trim().replace(/^URGENT:\s*/i, "");
+    if (!taskStaff.length) {
+      setNote({ tone: "bad", text: "Staff chunein" });
+      return;
+    }
+    if (clean.length < 2) {
+      setNote({ tone: "bad", text: "Kaam ka title likhein" });
+      return;
+    }
+    const count = Math.floor(Number(taskTarget));
+    setBusy("task");
+    setNote(null);
+    try {
+      for (const id of taskStaff) {
+        await apiFetch("/v1/admin/staff/tasks", {
+          method: "POST",
+          body: JSON.stringify({
+            staff_id: id,
+            title: urgent ? `URGENT: ${clean}` : clean,
+            task_type: taskType,
+            shop_name: taskShop.trim() || undefined,
+            note: taskNote.trim() || undefined,
+            due_label: due,
+            target_count: showTarget && count > 0 ? Math.min(500, count) : undefined,
+          }),
+        });
+      }
+      setTaskTitle("");
+      setTaskShop("");
+      setTaskNote("");
+      setTaskTarget("");
+      setDrawer(null);
+      setNote({
+        tone: "ok",
+        text:
+          taskStaff.length > 1
+            ? `${taskStaff.length} staff ko alag-alag task bheja — phone par Mere kaam me dikhega`
+            : "Task phone par Mere kaam me dikhega",
+      });
+      await qc.invalidateQueries({ queryKey: ["admin-staff-tasks"] });
+    } catch (err) {
+      setNote({ tone: "bad", text: err instanceof Error ? err.message : "Task nahi gaya" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function savePermissions() {
+    setBusy("perm");
+    setNote(null);
+    const saved: Record<string, Record<string, boolean>> = {};
+    for (const mod of MODULES) {
+      saved[mod.key] = {};
+      for (const roleName of roleCols) {
+        saved[mod.key][roleName] = roleName === adminKey ? true : bool(cells[mod.key]?.[roleName]);
+      }
+    }
+    try {
+      await apiFetch("/v1/admin/table/app_settings", {
+        method: "POST",
+        body: JSON.stringify({
+          key: "staff_permissions",
+          value: { modules: MODULES.map((mod) => mod.key), roles: roleCols, cells: saved },
+        }),
+      });
+      setCells(saved);
+      setNote({ tone: "ok", text: "Permissions save ho gayi" });
+      await qc.invalidateQueries({ queryKey: ["admin-table", "app_settings"] });
+    } catch (err) {
+      setNote({ tone: "bad", text: err instanceof Error ? err.message : "Permissions save nahi hui" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function issueQr() {
+    const n = Math.floor(Number(qrCount));
+    if (!qrStaff) {
+      setNote({ tone: "bad", text: "Pehle staff chunein" });
+      return;
+    }
+    if (!Number.isFinite(n) || n < 1 || n > 40) {
+      setNote({ tone: "bad", text: "Kitne sticker, 1 se 40" });
+      return;
+    }
+    setBusy("qr");
+    setNote(null);
+    try {
+      const data = await apiFetch<{ codes?: string[] }>("/v1/admin/staff/qr-stock", {
+        method: "POST",
+        body: JSON.stringify({ staff_id: qrStaff, count: n }),
+      });
+      setNote({ tone: "ok", text: `${data.codes?.length ?? n} khaali QR de diye` });
+      await qc.invalidateQueries({ queryKey: ["admin-staff-qr"] });
+    } catch (err) {
+      setNote({ tone: "bad", text: err instanceof Error ? err.message : "QR nahi diya" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function approveDesk(id: string) {
+    setBusy(id);
+    setNote(null);
+    try {
+      await apiFetch(`/v1/admin/staff/desk/${id}/approve`, { method: "POST" });
+      setNote({ tone: "ok", text: "Desk item approve ho gaya" });
+      await qc.invalidateQueries({ queryKey: ["admin-staff-desk"] });
+    } catch (err) {
+      setNote({ tone: "bad", text: err instanceof Error ? err.message : "Approve nahi hua" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function reviewTask(id: string, approved: boolean) {
+    const ok = window.confirm(approved ? "Approve karke payment mark karein?" : "Is task ko reject karein?");
+    if (!ok) return;
+    setBusy(id);
+    setNote(null);
+    try {
+      await apiFetch(`/v1/admin/staff/tasks/${id}/review`, {
+        method: "POST",
+        body: JSON.stringify({ approved }),
+      });
+      setNote({ tone: "ok", text: approved ? "Task approve ho gaya" : "Task reject ho gaya" });
+      await qc.invalidateQueries({ queryKey: ["admin-staff-tasks"] });
+    } catch (err) {
+      setNote({ tone: "bad", text: err instanceof Error ? err.message : "Review nahi hua" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function withdrawal(id: string, action: "paid" | "rejected") {
+    const ok = window.confirm(action === "paid" ? "Ise paid mark karein?" : "Is withdrawal ko reject karein?");
+    if (!ok) return;
+    setBusy(id);
+    setNote(null);
+    try {
+      await apiFetch(`/v1/admin/staff/withdrawals/${id}/${action}`, { method: "POST" });
+      setNote({ tone: "ok", text: action === "paid" ? "Paid mark ho gaya" : "Withdrawal reject ho gaya" });
+      await qc.invalidateQueries({ queryKey: ["admin-staff-withdrawals"] });
+    } catch (err) {
+      setNote({ tone: "bad", text: err instanceof Error ? err.message : "Withdrawal update nahi hua" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function sendTicket() {
+    if (!ticketStaff || ticketTitle.trim().length < 2) {
+      setNote({ tone: "bad", text: "Staff chunein aur ticket ka title likhein" });
+      return;
+    }
+    setBusy("ticket");
+    setNote(null);
+    try {
+      await apiFetch("/v1/admin/staff/tickets", {
+        method: "POST",
+        body: JSON.stringify({
+          staff_id: ticketStaff,
+          title: ticketTitle.trim(),
+          body: ticketBody.trim() || undefined,
+          contact_phone: ticketPhone.trim() || undefined,
+        }),
+      });
+      setTicketTitle("");
+      setTicketBody("");
+      setNote({ tone: "ok", text: "Ticket phone par Mere kaam me dikhega" });
+    } catch (err) {
+      setNote({ tone: "bad", text: err instanceof Error ? err.message : "Ticket nahi gaya" });
+    } finally {
+      setBusy("");
+    }
+  }
 
   return (
-    <>
-      <PageHeader
-        title="Staff & Roles"
-        subtitle="Admin users ko role assign kariye"
-        action={
-          <GoldButton variant="outline" onClick={() => { staffQ.refetch(); rolesQ.refetch(); }}>
-            <RefreshCw className="h-3.5 w-3.5 inline mr-1.5" /> Refresh
-          </GoldButton>
-        }
-      />
-
+    <div style={{ display: "grid", gap: 14 }}>
       {err && (
-        <div className="mb-4">
-          <ErrorBanner
-            message={err instanceof Error ? err.message : "Staff load fail"}
-            onRetry={() => {
-              staffQ.refetch();
-              rolesQ.refetch();
-            }}
-          />
-        </div>
+        <ErrorBanner
+          message={err instanceof Error ? err.message : "Staff load nahi hua"}
+          onRetry={() => {
+            void staffQ.refetch();
+            void tasksQ.refetch();
+            void qrReqQ.refetch();
+            void deskQ.refetch();
+            void withdrawalsQ.refetch();
+            void rolesQ.refetch();
+            void settingsQ.refetch();
+          }}
+        />
       )}
+      {note && drawer == null && <Banner tone={note.tone}>{note.text}</Banner>}
+      <KpiGrid>
+        <Kpi highlight label="Staff" value={staff.length} />
+        <Kpi label="Khule kaam" value={tasksQ.isLoading ? "—" : [...openByStaff.values()].reduce((sum, n) => sum + n, 0)} />
+        <Kpi label="Withdrawal pending" value={pendingPay.length} />
+        <Kpi label="Desk intezar" value={(deskQ.data ?? []).length} />
+      </KpiGrid>
 
-      <GoldCard className="p-4 mb-6">
-        <p className="text-[10px] uppercase tracking-[0.25em] text-[#d4af37]/70 font-bold mb-2">Grant staff access</p>
-        <p className="text-xs text-[#f5d97a]/70 mb-3">The person must already have a Karo login. This creates their staff profile. They can then switch to Staff in the app.</p>
-        <div className="grid sm:grid-cols-2 gap-2">
-          <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Mobile" className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name" className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-          <input value={zone} onChange={(e) => setZone(e.target.value)} placeholder="Zone / area" className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-          <input value={role} onChange={(e) => setRole(e.target.value)} placeholder="Role" className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-        </div>
-        <GoldButton
-          className="mt-3"
-          onClick={async () => {
-            setBusy("grant");
-            setNote("");
-            try {
-              const data = await apiFetch<{ staff?: { employee_code?: string; name?: string } }>("/v1/admin/staff/grant", {
-                method: "POST",
-                body: JSON.stringify({ phone, name, zone, role_label: role }),
-              });
-              setNote(`Staff profile ready${data.staff?.employee_code ? ` · ${data.staff.employee_code}` : ""}`);
-              setPhone("");
-              staffQ.refetch();
-            } catch (e) {
-              setNote(e instanceof Error ? e.message : "Could not grant staff");
-            } finally {
-              setBusy("");
-            }
-          }}
-        >
-          {busy === "grant" ? "Saving…" : "Create staff profile"}
-        </GoldButton>
-        {note && <p className="text-xs text-[#f5d97a] mt-2">{note}</p>}
-      </GoldCard>
-
-      <GoldCard className="p-4 mb-6">
-        <p className="text-[10px] uppercase tracking-[0.25em] text-[#d4af37]/70 font-bold mb-2">Assign a task</p>
-        <div className="grid sm:grid-cols-2 gap-2">
-          <select value={taskStaff} onChange={(e) => setTaskStaff(e.target.value)} className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]">
-            <option value="">Staff member</option>
-            {staff.map((s) => (
-              <option key={str(s.id)} value={str(s.id)}>{str(s.name, "Staff")} · {str(s.employee_code, "")}</option>
-            ))}
-          </select>
-          <select value={taskType} onChange={(e) => setTaskType(e.target.value)} className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]">
-            <option value="onboard">Onboard vendor · ₹200</option>
-            <option value="kyc">KYC · ₹50</option>
-            <option value="standee">Standee · ₹50</option>
-            <option value="call">Call</option>
-            <option value="survey">Survey</option>
-            <option value="custom">Custom</option>
-            <option value="category">Category upload</option>
-            <option value="care">Customer care</option>
-            <option value="review">Review check</option>
-          </select>
-          <input value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} placeholder="What should they do" className="sm:col-span-2 px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-          <input value={taskShop} onChange={(e) => setTaskShop(e.target.value)} placeholder="Shop name, for a standee or visit" className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-          <input value={taskNote} onChange={(e) => setTaskNote(e.target.value)} placeholder="Note the staff will see" className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-          <input value={taskTarget} onChange={(e) => setTaskTarget(e.target.value)} placeholder="How many (shops, calls, names)" className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-        </div>
-        <GoldButton
-          className="mt-3"
-          variant="outline"
-          onClick={async () => {
-            if (!taskStaff || taskTitle.trim().length < 2) {
-              setNote("Pick a staff member and write the task");
-              return;
-            }
-            setBusy("task");
-            try {
-              await apiFetch("/v1/admin/staff/tasks", {
-                method: "POST",
-                body: JSON.stringify({ staff_id: taskStaff, title: taskTitle.trim(), task_type: taskType, shop_name: taskShop.trim() || undefined, note: taskNote.trim() || undefined, target_count: Number(taskTarget) || undefined }),
-              });
-              setTaskTitle("");
-              setNote("Task is on their phone under Mere kaam");
-            } catch (e) {
-              setNote(e instanceof Error ? e.message : "Could not assign task");
-            } finally {
-              setBusy("");
-            }
-          }}
-        >
-          {busy === "task" ? "Sending…" : "Send task"}
-        </GoldButton>
-      </GoldCard>
-
-      <GoldCard className="p-4 mb-6">
-        <p className="text-[10px] uppercase tracking-[0.25em] text-[#d4af37]/70 font-bold mb-2">Blank QR standees</p>
-        <div className="flex gap-2">
-          <input value={qrCount} onChange={(e) => setQrCount(e.target.value)} className="w-24 px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-          <GoldButton variant="outline" onClick={async () => {
-            if (!taskStaff) { setNote("Pick a staff member first"); return; }
-            setBusy("qr");
-            try {
-              const data = await apiFetch<{ codes?: string[] }>("/v1/admin/staff/qr-stock", { method: "POST", body: JSON.stringify({ staff_id: taskStaff, count: Number(qrCount) || 10 }) });
-              setNote(`${data.codes?.length ?? 0} blank QR codes issued`);
-              qrReqQ.refetch();
-            } catch (e) {
-              setNote(e instanceof Error ? e.message : "Could not issue QR");
-            } finally { setBusy(""); }
-          }}>{busy === "qr" ? "Issuing…" : "Issue to selected staff"}</GoldButton>
-        </div>
-        <div className="mt-3 space-y-1">
-          {(qrReqQ.data ?? []).map((r) => (
-            <p key={str(r.id)} className="text-xs text-[#f5d97a]/80">{str(r.staff_name, "Staff")} asked for more standees</p>
-          ))}
-        </div>
-      </GoldCard>
-
-      <GoldCard className="p-4 mb-6">
-        <p className="text-[10px] uppercase tracking-[0.25em] text-[#d4af37]/70 font-bold mb-2">Category uploads to approve</p>
-        {(deskQ.data ?? []).length === 0 ? <p className="text-xs text-[#f5d97a]/60">None waiting.</p> : (deskQ.data ?? []).map((d) => (
-          <div key={str(d.id)} className="flex items-center gap-2 text-xs text-[#fff8dc] mb-2">
-            <span className="font-bold">{str(d.title)}</span>
-            <span className="text-[#f5d97a]/70">{str(d.parent_name)} · {str(d.staff_name)}</span>
-            <GoldButton size="sm" onClick={async () => {
-              await apiFetch(`/v1/admin/staff/desk/${str(d.id)}/approve`, { method: "POST" });
-              deskQ.refetch();
-            }}>Approve</GoldButton>
-          </div>
-        ))}
-      </GoldCard>
-
-      <GoldCard className="p-4 mb-6">
-        <p className="text-[10px] uppercase tracking-[0.25em] text-[#d4af37]/70 font-bold mb-2">Give a ticket</p>
-        <div className="grid sm:grid-cols-2 gap-2">
-          <select value={taskStaff} onChange={(e) => setTaskStaff(e.target.value)} className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]">
-            <option value="">Staff member</option>
-            {staff.map((s) => (
-              <option key={`t-${str(s.id)}`} value={str(s.id)}>{str(s.name, "Staff")}</option>
-            ))}
-          </select>
-          <input value={ticketPhone} onChange={(e) => setTicketPhone(e.target.value)} placeholder="Customer phone to call" className="px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-          <input value={ticketTitle} onChange={(e) => setTicketTitle(e.target.value)} placeholder="Ticket title" className="sm:col-span-2 px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-          <input value={ticketBody} onChange={(e) => setTicketBody(e.target.value)} placeholder="What happened" className="sm:col-span-2 px-3 py-2 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a]" />
-        </div>
-        <GoldButton className="mt-3" variant="outline" onClick={async () => {
-          if (!taskStaff || ticketTitle.trim().length < 2) {
-            setNote("Pick a staff member and write the ticket");
-            return;
-          }
-          setBusy("ticket");
-          try {
-            await apiFetch("/v1/admin/staff/tickets", {
-              method: "POST",
-              body: JSON.stringify({ staff_id: taskStaff, title: ticketTitle.trim(), body: ticketBody.trim() || undefined, contact_phone: ticketPhone.trim() || undefined }),
-            });
-            setTicketTitle("");
-            setTicketBody("");
-            setNote("Ticket is on their phone under Mere kaam");
-          } catch (e) {
-            setNote(e instanceof Error ? e.message : "Could not send ticket");
-          } finally {
-            setBusy("");
-          }
-        }}>{busy === "ticket" ? "Sending…" : "Send ticket"}</GoldButton>
-      </GoldCard>
-
-      <GoldCard className="p-4 mb-6">
-        <p className="text-[10px] uppercase tracking-[0.25em] text-[#d4af37]/70 font-bold mb-2">Tasks waiting for review</p>
-        {(tasksQ.data ?? []).filter((t) => str(t.status) === "submitted").length === 0 ? (
-          <p className="text-xs text-[#f5d97a]/60">No submitted tasks.</p>
-        ) : (
-          <div className="space-y-2">
-            {(tasksQ.data ?? []).filter((t) => str(t.status) === "submitted").map((t) => (
-              <div key={str(t.id)} className="flex flex-wrap items-center gap-2 text-xs text-[#fff8dc]">
-                <span className="font-bold">{str(t.title)}</span>
-                <span className="text-[#f5d97a]/70">{str(t.task_type)} · ₹{str(t.amount_inr, "0")}</span>
-                <GoldButton size="sm" onClick={async () => {
-                  await apiFetch(`/v1/admin/staff/tasks/${str(t.id)}/review`, { method: "POST", body: JSON.stringify({ approved: true }) });
-                  tasksQ.refetch();
-                }}>Approve & pay</GoldButton>
-                <GoldButton size="sm" variant="outline" onClick={async () => {
-                  await apiFetch(`/v1/admin/staff/tasks/${str(t.id)}/review`, { method: "POST", body: JSON.stringify({ approved: false }) });
-                  tasksQ.refetch();
-                }}>Reject</GoldButton>
-              </div>
-            ))}
-          </div>
-        )}
-      </GoldCard>
-
-      <GoldCard className="p-4 mb-6">
-        <p className="text-[10px] uppercase tracking-[0.25em] text-[#d4af37]/70 font-bold mb-2">Staff withdrawals</p>
-        {(withdrawalsQ.data ?? []).length === 0 ? (
-          <p className="text-xs text-[#f5d97a]/60">No withdrawal requests.</p>
-        ) : (
-          <div className="space-y-2">
-            {(withdrawalsQ.data ?? []).map((w) => (
-              <div key={str(w.id)} className="flex flex-wrap items-center gap-2 text-xs text-[#fff8dc]">
-                <span className="font-bold">{str(w.staff_name, "Staff")}</span>
-                <span>₹{str(w.amount_inr)}</span>
-                <span className="text-[#f5d97a]/70">{str(w.upi_id)} · {str(w.status)}</span>
-                {str(w.status) === "pending" && (
-                  <>
-                    <GoldButton size="sm" onClick={async () => {
-                      await apiFetch(`/v1/admin/staff/withdrawals/${str(w.id)}/paid`, { method: "POST" });
-                      withdrawalsQ.refetch();
-                    }}>Pay</GoldButton>
-                    <GoldButton size="sm" variant="outline" onClick={async () => {
-                      await apiFetch(`/v1/admin/staff/withdrawals/${str(w.id)}/rejected`, { method: "POST" });
-                      withdrawalsQ.refetch();
-                    }}>Reject</GoldButton>
-                  </>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </GoldCard>
-
-      <div className="mb-6">
-        <p className="text-[10px] uppercase tracking-[0.25em] text-[#d4af37]/70 font-bold mb-2">
-          Staff Members ({staff.length})
-        </p>
-        <GoldCard className="p-3 mb-3">
-          <div className="relative">
-            <Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#d4af37]/70" />
-            <input
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-              placeholder="Search staff…"
-              className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a] placeholder:text-[#f5d97a]/40 focus:outline-none focus:border-[#d4af37]"
-            />
-          </div>
-        </GoldCard>
+      <Panel title="Team" aside={<Btn tone="orange" onClick={() => { setDrawer("invite"); setNote(null); }}>+ Staff jodein</Btn>}>
+        <Field label="Staff dhoondhein">
+          <TextInput value={q} placeholder="Naam, phone, role" onChange={(e) => setQ(e.target.value)} />
+        </Field>
         {staffQ.isLoading ? (
-          <GoldCard className="p-8 text-center">
-            <Loader2 className="h-5 w-5 animate-spin text-[#d4af37] mx-auto" />
-          </GoldCard>
-        ) : filtered.length === 0 ? (
-          <GoldCard className="p-8 text-center">
-            <p className="text-xs text-[#f5d97a]/60">
-              {staff.length === 0 ? "Abhi koi staff member registered nahi hai." : "No matches"}
-            </p>
-          </GoldCard>
+          <Banner>Load ho raha hai…</Banner>
         ) : (
-          <div className="space-y-2">
-            {filtered.map((s) => (
-              <GoldCard key={str(s.id)} className="p-3">
-                <div className="flex items-center gap-3">
-                  <div className="h-10 w-10 rounded-full overflow-hidden border border-[#d4af37]/40 bg-gradient-to-br from-[#fff8dc] to-[#d4af37] grid place-items-center flex-shrink-0">
-                    <span className="font-bold text-[#1a1a1a] text-sm">
-                      {str(s.name || s.email || "?", "?").charAt(0).toUpperCase()}
-                    </span>
+          <DeskTable
+            empty={staff.length ? "Koi match nahi" : "Abhi koi staff nahi"}
+            rows={filtered}
+            rowKey={(row, index) => str(row.id, String(index))}
+            columns={[
+              {
+                key: "name",
+                label: "Staff",
+                render: (row) => (
+                  <div>
+                    <b>{str(row.name, "Bina naam")}</b>
+                    <small style={{ display: "block", color: "#7b7a88", fontWeight: 700 }}>
+                      {[maskPhone(row.phone) !== "—" ? maskPhone(row.phone) : "", str(row.employee_code)].filter(Boolean).join(" · ") || "—"}
+                    </small>
                   </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <h4 className="text-sm font-bold text-[#fff8dc] truncate">{str(s.name, "Unnamed")}</h4>
-                      {bool(s.verified) && (
-                        <span className="inline-flex items-center gap-0.5 text-[9px] px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                          <ShieldCheck className="h-2 w-2" /> VERIFIED
-                        </span>
-                      )}
-                      {bool(s.is_blocked) && (
-                        <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-red-500/15 text-red-300 border border-red-500/30">
-                          BLOCKED
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-[11px] text-[#f5d97a]/70 truncate">
-                      {[s.designation, s.department].filter(Boolean).join(" · ") || str(s.email, "—")}
-                    </p>
-                  </div>
-                </div>
-              </GoldCard>
-            ))}
-          </div>
+                ),
+              },
+              { key: "role", label: "Role", render: (row) => str(row.role_label || row.designation, "—") },
+              { key: "zone", label: "Zone", render: (row) => str(row.zone, "—") },
+              { key: "duty", label: "Aaj", render: (row) => dutyCell(row) },
+              {
+                key: "tasks",
+                label: "Tasks",
+                render: (row) => (tasksQ.isLoading || tasksQ.isError ? "—" : String(openByStaff.get(str(row.id)) ?? 0)),
+              },
+              {
+                key: "action",
+                label: "",
+                render: (row) => (
+                  <Btn onClick={() => openTask(str(row.id))}>Task / Role</Btn>
+                ),
+              },
+            ]}
+          />
         )}
+      </Panel>
+
+      <Panel
+        title="Kaun kya kar sakta hai"
+        aside={
+          <Btn tone="dark" disabled={busy === "perm"} onClick={() => void savePermissions()}>
+            {busy === "perm" ? "Save ho raha hai…" : "Save"}
+          </Btn>
+        }
+      >
+        <p className="ko-note">Toggle ke baad Save dabayein. Admin column hamesha on rahega.</p>
+        <DeskTable
+          rows={MODULES.map((mod) => ({ id: mod.key, label: mod.label }))}
+          rowKey={(row) => str(row.id)}
+          columns={[
+            { key: "label", label: "Module" },
+            ...roleCols.map((roleName) => ({
+              key: roleName,
+              label: roleText(roleName),
+              render: (row: Record<string, unknown>) => {
+                const mod = str(row.id);
+                const locked = roleName === adminKey;
+                const on = locked || bool(cells[mod]?.[roleName]);
+                return (
+                  <span style={locked ? { opacity: 0.6, pointerEvents: "none", display: "inline-block" } : undefined}>
+                    <Toggle
+                      on={on}
+                      label={`${roleText(roleName)} ${str(row.label)}`}
+                      onClick={() => {
+                        if (locked) return;
+                        setCells((prev) => ({
+                          ...prev,
+                          [mod]: { ...prev[mod], [roleName]: !bool(prev[mod]?.[roleName]) },
+                        }));
+                      }}
+                    />
+                  </span>
+                );
+              },
+            })),
+          ]}
+        />
+      </Panel>
+
+      <Panel title="Jo role abhi lage hain">
+        <DeskTable
+          empty="Koi role assignment nahi"
+          rows={roles}
+          rowKey={(row, index) => str(row.id, String(index))}
+          columns={[
+            { key: "user_id", label: "User", render: (row) => str(row.user_id || row.email, "—") },
+            { key: "role", label: "Role", render: (row) => <Pill tone="bl">{roleText(str(row.role, "—"))}</Pill> },
+          ]}
+        />
+      </Panel>
+
+      <Panel title="Category uploads">
+        <DeskTable
+          empty="Koi item intezar me nahi"
+          rows={deskQ.data ?? []}
+          rowKey={(row, index) => str(row.id, String(index))}
+          columns={[
+            { key: "title", label: "Kaam", render: (row) => str(row.title, "Item") },
+            { key: "parent_name", label: "Parent", render: (row) => str(row.parent_name, "—") },
+            { key: "staff_name", label: "Staff", render: (row) => str(row.staff_name, "—") },
+            {
+              key: "action",
+              label: "",
+              render: (row) => (
+                <Btn tone="ok" disabled={busy === str(row.id)} onClick={() => void approveDesk(str(row.id))}>
+                  Approve
+                </Btn>
+              ),
+            },
+          ]}
+        />
+      </Panel>
+
+      <Panel title="Review ke intezar me">
+        <DeskTable
+          empty="Koi submitted task nahi"
+          rows={submitted}
+          rowKey={(row, index) => str(row.id, String(index))}
+          columns={[
+            { key: "title", label: "Task", render: (row) => str(row.title, "Task") },
+            { key: "task_type", label: "Type", render: (row) => str(row.task_type, "—") },
+            { key: "amount_inr", label: "Amount", render: (row) => inr(row.amount_inr) },
+            {
+              key: "action",
+              label: "",
+              render: (row) => (
+                <span style={{ display: "inline-flex", gap: 6 }}>
+                  <Btn tone="ok" disabled={busy === str(row.id)} onClick={() => void reviewTask(str(row.id), true)}>
+                    Approve aur pay
+                  </Btn>
+                  <Btn tone="no" disabled={busy === str(row.id)} onClick={() => void reviewTask(str(row.id), false)}>
+                    Reject
+                  </Btn>
+                </span>
+              ),
+            },
+          ]}
+        />
+      </Panel>
+
+      <Panel title="Staff withdrawals">
+        <DeskTable
+          empty="Koi withdrawal nahi"
+          rows={withdrawalsQ.data ?? []}
+          rowKey={(row, index) => str(row.id, String(index))}
+          columns={[
+            { key: "staff_name", label: "Staff", render: (row) => str(row.staff_name, "Staff") },
+            { key: "amount_inr", label: "Raqam", render: (row) => inr(row.amount_inr) },
+            { key: "upi_id", label: "UPI", render: (row) => str(row.upi_id, "—") },
+            {
+              key: "status",
+              label: "Status",
+              render: (row) => <Pill tone={str(row.status) === "paid" ? "ok" : str(row.status) === "rejected" ? "rj" : "pd"}>{str(row.status, "—")}</Pill>,
+            },
+            {
+              key: "action",
+              label: "",
+              render: (row) =>
+                str(row.status) === "pending" ? (
+                  <span style={{ display: "inline-flex", gap: 6 }}>
+                    <Btn tone="ok" disabled={busy === str(row.id)} onClick={() => void withdrawal(str(row.id), "paid")}>
+                      Paid
+                    </Btn>
+                    <Btn tone="no" disabled={busy === str(row.id)} onClick={() => void withdrawal(str(row.id), "rejected")}>
+                      Reject
+                    </Btn>
+                  </span>
+                ) : (
+                  "—"
+                ),
+            },
+          ]}
+        />
+      </Panel>
+
+      <div className="ko-grid-2">
+        <Panel title="Khaali QR">
+          <Field label="Staff">
+            <select className="ko-in" value={qrStaff} onChange={(e) => setQrStaff(e.target.value)}>
+              <option value="">Staff chunein</option>
+              {staff.map((row) => (
+                <option key={str(row.id)} value={str(row.id)}>
+                  {str(row.name, "Staff")}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Kitne (1–40)">
+            <TextInput inputMode="numeric" value={qrCount} onChange={(e) => setQrCount(e.target.value)} />
+          </Field>
+          <Btn disabled={busy === "qr"} onClick={() => void issueQr()}>
+            {busy === "qr" ? "De rahe hain…" : "Is staff ko dein"}
+          </Btn>
+          <div style={{ marginTop: 12 }}>
+            {(qrReqQ.data ?? []).map((row) => (
+              <p key={str(row.id)} className="ko-note">
+                {str(row.staff_name, "Staff")} ne aur standee maange · {when(row.created_at)}
+              </p>
+            ))}
+            {!qrReqQ.isLoading && !(qrReqQ.data ?? []).length && <p className="ko-note">Koi QR request nahi</p>}
+          </div>
+        </Panel>
+        <Panel title="Ticket dein">
+          <Field label="Staff">
+            <select className="ko-in" value={ticketStaff} onChange={(e) => setTicketStaff(e.target.value)}>
+              <option value="">Staff chunein</option>
+              {staff.map((row) => (
+                <option key={`t-${str(row.id)}`} value={str(row.id)}>
+                  {str(row.name, "Staff")}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Customer phone">
+            <TextInput value={ticketPhone} placeholder="Call karna ho to number" onChange={(e) => setTicketPhone(e.target.value)} />
+          </Field>
+          <Field label="Title">
+            <TextInput value={ticketTitle} onChange={(e) => setTicketTitle(e.target.value)} />
+          </Field>
+          <Field label="Kya hua">
+            <TextInput value={ticketBody} onChange={(e) => setTicketBody(e.target.value)} />
+          </Field>
+          <Btn disabled={busy === "ticket"} onClick={() => void sendTicket()}>
+            {busy === "ticket" ? "Bhej rahe hain…" : "Ticket bhejein"}
+          </Btn>
+        </Panel>
       </div>
 
-      <p className="text-[10px] uppercase tracking-[0.25em] text-[#d4af37]/70 font-bold mb-2">
-        Role Assignments
-      </p>
-      <GoldCard className="p-3 sm:p-4">
-        {rolesQ.isLoading ? (
-          <div className="grid place-items-center py-16">
-            <Loader2 className="h-6 w-6 animate-spin text-[#d4af37]" />
-          </div>
-        ) : Object.keys(grouped).length === 0 ? (
-          <div className="text-center py-16">
-            <Shield className="h-10 w-10 text-[#d4af37]/40 mx-auto mb-3" />
-            <p className="text-sm text-[#f5d97a]/60">Abhi koi staff member nahi hai.</p>
-          </div>
-        ) : (
-          <div className="divide-y divide-[#d4af37]/10">
-            {Object.entries(grouped).map(([uid, userRoles]) => (
-              <div key={uid} className="py-3 px-2 flex flex-col sm:flex-row sm:items-center gap-3">
-                <div className="flex-1 min-w-0">
-                  <p className="text-[10px] uppercase tracking-[0.2em] text-[#d4af37]/60 mb-1">User ID</p>
-                  <p className="text-xs text-[#fff8dc] font-mono truncate">{uid}</p>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {userRoles.map((r) => (
-                    <span
-                      key={str(r.id)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider text-[#1a1208]"
-                      style={{
-                        background: "linear-gradient(180deg, #fff8dc, #f5d97a, #d4af37)",
-                      }}
-                    >
-                      {str(r.role).replace("_", " ")}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </GoldCard>
+      {drawer === "invite" && (
+        <Drawer
+          title="Staff jodein"
+          subtitle="Pehle Karo login hona chahiye. Ye unki staff profile banata hai."
+          onClose={() => setDrawer(null)}
+          footer={
+            <Btn tone="orange" disabled={busy === "grant"} onClick={() => void grant()}>
+              {busy === "grant" ? "Save ho raha hai…" : "Staff profile banayein"}
+            </Btn>
+          }
+        >
+          {note && <Banner tone={note.tone}>{note.text}</Banner>}
+          <Field label="Mobile">
+            <TextInput value={phone} inputMode="tel" placeholder="10 ank" onChange={(e) => setPhone(e.target.value)} />
+          </Field>
+          <Field label="Naam">
+            <TextInput value={name} onChange={(e) => setName(e.target.value)} />
+          </Field>
+          <Field label="Zone">
+            <TextInput value={zone} placeholder="Area" onChange={(e) => setZone(e.target.value)} />
+          </Field>
+          <Field label="Role">
+            <TextInput value={role} onChange={(e) => setRole(e.target.value)} />
+          </Field>
+        </Drawer>
+      )}
 
-      <GoldCard className="mt-4 p-4">
-        <p className="text-[10px] uppercase tracking-[0.25em] text-[#d4af37]/70 font-bold mb-2">💡 Tip</p>
-        <p className="text-xs text-[#f5d97a]/70 leading-relaxed">
-          Staff member pehle <code className="text-[#d4af37]">/login</code> page se "Request Access" se
-          signup karein. Phir unka User ID aapko email confirmation ya database se mil jayega — yahan
-          paste karke role assign kar dijiye.
-        </p>
-      </GoldCard>
-    </>
+      {drawer === "task" && (
+        <Drawer
+          title="Task / Role"
+          subtitle="Ek se zyada staff chunein to har ek ko alag request jayegi."
+          onClose={() => setDrawer(null)}
+          footer={
+            <Btn tone="orange" disabled={busy === "task"} onClick={() => void sendTasks()}>
+              {busy === "task" ? "Bhej rahe hain…" : "Task bhejein"}
+            </Btn>
+          }
+        >
+          {note && <Banner tone={note.tone}>{note.text}</Banner>}
+          <div className="ko-field">
+            <span>Staff</span>
+            <Chips>
+              {staff.map((row) => (
+                <Chip key={str(row.id)} on={taskStaff.includes(str(row.id))} onClick={() => toggleTaskStaff(str(row.id))}>
+                  {str(row.name, "Staff")}
+                </Chip>
+              ))}
+            </Chips>
+          </div>
+          <div className="ko-field">
+            <span>Kaam ka type</span>
+            <Chips>
+              {TASK_TYPES.map(([id, label]) => (
+                <Chip key={id} on={taskType === id} onClick={() => setTaskType(id)}>
+                  {label}
+                </Chip>
+              ))}
+            </Chips>
+          </div>
+          <Field label="Title">
+            <TextInput value={taskTitle} placeholder="Kya karna hai" onChange={(e) => setTaskTitle(e.target.value)} />
+          </Field>
+          <Field label="Area / dukaan">
+            <TextInput value={taskShop} placeholder="Area ya dukaan" onChange={(e) => setTaskShop(e.target.value)} />
+          </Field>
+          {showTarget && (
+            <Field label="Kitne">
+              <TextInput inputMode="numeric" value={taskTarget} onChange={(e) => setTaskTarget(e.target.value)} />
+            </Field>
+          )}
+          <Field label="Note">
+            <TextArea value={taskNote} placeholder="Staff ko dikhega" onChange={(e) => setTaskNote(e.target.value)} />
+          </Field>
+          <Chips>
+            {DUE.map((item) => (
+              <Chip key={item} on={due === item} onClick={() => setDue(item)}>
+                {item}
+              </Chip>
+            ))}
+            <Chip on={urgent} onClick={() => setUrgent((value) => !value)}>
+              Urgent
+            </Chip>
+          </Chips>
+        </Drawer>
+      )}
+    </div>
   );
 }

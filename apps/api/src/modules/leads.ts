@@ -130,9 +130,79 @@ leadsRouter.post(
 );
 
 leadsRouter.get(
+  "/shop-orders",
+  asyncHandler(async (req, res) => {
+    await ensureOrderTrackingSchema();
+    const uid = req.userId!;
+    try {
+      const { rows } = await getPool().query(
+        `select o.id, o.vendor_id, o.status, o.items, o.total_inr, o.note, o.created_at, o.updated_at,
+                o.cancel_reason, o.cancelled_at, o.carrier, o.tracking_number, o.shipment_status,
+                o.eta_text, o.shipment_provider, o.delivered_at, o.address as delivery_address,
+                coalesce(v.business_name, v.owner_name, 'Shop') as shop_name,
+                v.avatar_url as shop_avatar,
+                v.whatsapp as shop_phone,
+                v.rating_avg::float as shop_rating,
+                coalesce(v.rating_count, 0)::int as shop_rating_count,
+                coalesce(v.verified, false) as shop_verified,
+                nullif(trim(concat_ws(', ', nullif(v.address, ''), nullif(v.city, ''))), '') as shop_address,
+                v.city as city,
+                coalesce(v.live_lat, v.lat) as vendor_lat,
+                coalesce(v.live_lng, v.lng) as vendor_lng,
+                d.slug as shop_code,
+                (o.status = 'new') as cancellable,
+                (
+                  o.status in ('delivered', 'completed', 'done')
+                  and coalesce(o.delivered_at, o.updated_at) is not null
+                  and coalesce(o.delivered_at, o.updated_at) > now() - interval '7 days'
+                  and not exists (
+                    select 1 from public.order_return_requests r
+                     where r.order_id = o.id and r.customer_id = $1
+                  )
+                ) as returnable,
+                (
+                  o.status in ('delivered', 'completed', 'done')
+                ) as reviewable,
+                (
+                  select jsonb_build_object(
+                    'id', r.id, 'kind', r.kind, 'reason', r.reason, 'status', r.status, 'created_at', r.created_at
+                  )
+                    from public.order_return_requests r
+                   where r.order_id = o.id and r.customer_id = $1
+                   order by r.created_at desc
+                   limit 1
+                ) as return_request,
+                (
+                  select jsonb_build_object('stars', rv.stars, 'comment', rv.comment, 'created_at', rv.created_at)
+                    from public.vendor_reviews rv
+                   where rv.lead_id = o.id and rv.customer_id = $1
+                   order by rv.created_at desc
+                   limit 1
+                ) as review
+           from public.shop_orders o
+           left join public.vendors v on v.user_id = o.vendor_id
+           left join lateral (
+             select slug from public.digital_shops where user_id = o.vendor_id and slug is not null limit 1
+           ) d on true
+          where o.customer_id = $1
+          order by o.created_at desc
+          limit 200`,
+        [uid],
+      );
+      return ok(res, { orders: rows });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "query failed";
+      console.warn("[leads] shop-orders", msg);
+      if (/does not exist/i.test(msg)) return ok(res, { orders: [] });
+      throw err;
+    }
+  }),
+);
+
+leadsRouter.get(
   "/mine",
   asyncHandler(async (req, res) => {
-    await ensureVendorSchema();
+    await ensureOrderTrackingSchema();
     const uid = req.userId!;
     const pool = getPool();
     const [asCustomer, notifs] = await Promise.all([
@@ -147,6 +217,60 @@ leadsRouter.get(
                 n.quoted_price::float as amount,
                 cat.image_url as service_image,
                 cat.icon as service_icon,
+                l.cancel_reason,
+                l.cancelled_at,
+                l.carrier,
+                l.tracking_number,
+                l.shipment_status,
+                l.eta_text,
+                l.shipment_provider,
+                l.delivered_at,
+                v.address as vendor_address,
+                v.city as vendor_city,
+                v.rating_avg::float as vendor_rating,
+                coalesce(v.rating_count, 0)::int as vendor_rating_count,
+                coalesce(v.verified, false) as vendor_verified,
+                coalesce(v.live_lat, v.lat) as vendor_lat,
+                coalesce(v.live_lng, v.lng) as vendor_lng,
+                (
+                  l.status in ('placed', 'new', 'pending', 'accepted')
+                  and not exists (
+                    select 1 from public.vendor_status_updates su
+                     where su.lead_id = l.id
+                       and su.status_key in ('on_the_way', 'arrived', 'working', 'completed')
+                  )
+                ) as cancellable,
+                (
+                  l.status in ('completed', 'delivered', 'done')
+                  and coalesce(l.delivered_at, l.updated_at) is not null
+                  and coalesce(l.delivered_at, l.updated_at) > now() - interval '7 days'
+                  and not exists (
+                    select 1 from public.order_return_requests r
+                     where r.order_id = l.id and r.customer_id = $1
+                  )
+                ) as returnable,
+                (l.status in ('completed', 'delivered', 'done')) as reviewable,
+                coalesce((
+                  select jsonb_agg(jsonb_build_object('key', su.status_key, 'at', su.created_at) order by su.created_at)
+                    from public.vendor_status_updates su
+                   where su.lead_id = l.id and su.status_key is not null
+                ), '[]'::jsonb) as progress_steps,
+                (
+                  select jsonb_build_object(
+                    'id', r.id, 'kind', r.kind, 'reason', r.reason, 'status', r.status, 'created_at', r.created_at
+                  )
+                    from public.order_return_requests r
+                   where r.order_id = l.id and r.customer_id = $1
+                   order by r.created_at desc
+                   limit 1
+                ) as return_request,
+                (
+                  select jsonb_build_object('stars', rv.stars, 'comment', rv.comment, 'created_at', rv.created_at)
+                    from public.vendor_reviews rv
+                   where rv.lead_id = l.id and rv.customer_id = $1
+                   order by rv.created_at desc
+                   limit 1
+                ) as review,
                 coalesce((
                   select jsonb_agg(jsonb_build_object(
                     'id', q.user_id,
@@ -369,11 +493,363 @@ leadsRouter.post(
   }),
 );
 
-async function ownLead(leadId: string, userId: string) {
+const TRACK_COLS = [
+  "cancel_reason text",
+  "cancelled_at timestamptz",
+  "carrier text",
+  "tracking_number text",
+  "shipment_status text",
+  "eta_text text",
+  "shipment_provider text",
+  "delivered_at timestamptz",
+];
+
+let trackingSchema: Promise<void> | null = null;
+
+/** Idempotent columns/tables for courier, cancel, and return. Safe to run on every boot. */
+function ensureOrderTrackingSchema() {
+  if (!trackingSchema) {
+    trackingSchema = applyOrderTrackingSchema().catch((err) => {
+      trackingSchema = null;
+      throw err;
+    });
+  }
+  return trackingSchema;
+}
+
+async function applyOrderTrackingSchema() {
   await ensureVendorSchema();
+  const pool = getPool();
+  for (const col of TRACK_COLS) {
+    await pool.query(`alter table public.leads add column if not exists ${col}`);
+  }
+  await pool.query(
+    `create table if not exists public.order_return_requests (
+      id uuid primary key default gen_random_uuid(),
+      order_id uuid not null,
+      order_kind text not null,
+      customer_id uuid not null,
+      kind text not null,
+      reason text not null,
+      photo_urls text[] not null default '{}',
+      status text not null default 'requested',
+      created_at timestamptz not null default now()
+    )`,
+  );
+  await pool.query(
+    `create unique index if not exists order_return_requests_order_uidx on public.order_return_requests (order_id)`,
+  );
+  await pool.query(
+    `create index if not exists order_return_requests_customer_idx on public.order_return_requests (customer_id, created_at desc)`,
+  );
+  try {
+    for (const col of TRACK_COLS) {
+      await pool.query(`alter table public.shop_orders add column if not exists ${col}`);
+    }
+  } catch (err) {
+    console.warn("[leads] shop order columns", err instanceof Error ? err.message : "unavailable");
+  }
+}
+
+async function ownLead(leadId: string, userId: string) {
+  await ensureOrderTrackingSchema();
   const { rows } = await getPool().query(`select * from public.leads where id = $1 and customer_id = $2`, [leadId, userId]);
   return rows[0] ?? null;
 }
+
+const OPEN_LEAD_STATUSES = ["placed", "new", "pending", "accepted"];
+const DONE_STATUSES = ["completed", "delivered", "done"];
+const BLOCKING_PROGRESS = ["on_the_way", "arrived", "working", "completed"];
+const PhotoUrl = z
+  .string()
+  .trim()
+  .max(500)
+  .refine((s) => /^https?:\/\//i.test(s), "Photo must be an uploaded image");
+
+function withinReturnWindow(row: { delivered_at?: unknown; updated_at?: unknown }) {
+  const stamp = row.delivered_at ?? row.updated_at;
+  if (!stamp) return false;
+  const t = new Date(String(stamp)).getTime();
+  return Number.isFinite(t) && Date.now() - t < 7 * 864e5;
+}
+
+async function leadById(id: string) {
+  const { rows } = await getPool().query(
+    `select id, customer_id, status, customer_approved_vendor_id, accepted_vendor_ids, delivered_at, updated_at
+       from public.leads where id = $1`,
+    [id],
+  );
+  return rows[0] as
+    | {
+        id: string;
+        customer_id: string;
+        status: string;
+        customer_approved_vendor_id: string | null;
+        accepted_vendor_ids: string[] | null;
+        delivered_at: string | null;
+        updated_at: string | null;
+      }
+    | undefined;
+}
+
+async function shopById(id: string) {
+  const { rows } = await getPool().query(
+    `select id, customer_id, vendor_id, status, delivered_at, updated_at from public.shop_orders where id = $1`,
+    [id],
+  );
+  return rows[0] as
+    | {
+        id: string;
+        customer_id: string;
+        vendor_id: string | null;
+        status: string;
+        delivered_at: string | null;
+        updated_at: string | null;
+      }
+    | undefined;
+}
+
+function ownerFail(res: Parameters<typeof fail>[0], row: { customer_id?: string } | undefined, userId: string) {
+  if (!row) return fail(res, 404, "Order not found");
+  if (row.customer_id !== userId) return fail(res, 403, "Not your order");
+  return null;
+}
+
+async function progressStarted(leadId: string) {
+  const { rows } = await getPool().query(
+    `select 1 from public.vendor_status_updates
+      where lead_id = $1 and status_key = any($2::text[])
+      limit 1`,
+    [leadId, BLOCKING_PROGRESS],
+  );
+  return rows.length > 0;
+}
+
+function isUnique(err: unknown) {
+  return typeof err === "object" && err != null && "code" in err && (err as { code?: string }).code === "23505";
+}
+
+async function insertReturn(orderId: string, orderKind: string, userId: string, kind: string, reason: string, photos: string[]) {
+  const { rows } = await getPool().query(
+    `insert into public.order_return_requests (order_id, order_kind, customer_id, kind, reason, photo_urls, status)
+     values ($1, $2, $3, $4, $5, $6::text[], 'requested')
+     returning id, kind, reason, status, created_at`,
+    [orderId, orderKind, userId, kind, reason, photos],
+  );
+  return rows[0];
+}
+
+async function hasReturn(orderId: string, userId: string) {
+  const { rows } = await getPool().query(
+    `select id from public.order_return_requests where order_id = $1 and customer_id = $2 limit 1`,
+    [orderId, userId],
+  );
+  return Boolean(rows[0]);
+}
+
+async function saveReview(
+  orderId: string,
+  vendorId: string,
+  customerId: string,
+  stars: number,
+  comment: string | null,
+) {
+  const pool = getPool();
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const { rows } = await client.query(
+      `insert into public.vendor_reviews (lead_id, vendor_id, customer_id, stars, comment, tags)
+       values ($1, $2, $3, $4, $5, '{}')
+       on conflict (lead_id, vendor_id) do update
+         set stars = excluded.stars, comment = excluded.comment, updated_at = now()
+       returning stars, comment, created_at`,
+      [orderId, vendorId, customerId, stars, comment],
+    );
+    await client.query(
+      `update public.vendors v
+          set rating_avg = s.avg, rating_count = s.n
+         from (
+           select round(avg(stars)::numeric, 2) as avg, count(*)::int as n
+             from public.vendor_reviews where vendor_id = $1
+         ) s
+        where v.user_id = $1`,
+      [vendorId],
+    );
+    await client.query("commit");
+    return rows[0];
+  } catch (err) {
+    await client.query("rollback");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+const CancelBody = z.object({ reason: z.string().trim().min(1).max(160) });
+const ReturnBody = z.object({
+  kind: z.enum(["return", "exchange"]),
+  reason: z.string().trim().min(1).max(200),
+  photo_urls: z.array(PhotoUrl).max(4).optional(),
+});
+const ReviewBody = z.object({
+  stars: z.number().int().min(1).max(5),
+  comment: z.string().trim().max(1000).optional(),
+});
+
+leadsRouter.post(
+  "/:id/cancel",
+  asyncHandler(async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) return fail(res, 400, "Invalid order id");
+    const body = CancelBody.safeParse(req.body);
+    if (!body.success) return zodFail(res, body.error);
+    await ensureOrderTrackingSchema();
+    const row = await leadById(id.data);
+    const denied = ownerFail(res, row, req.userId!);
+    if (denied) return denied;
+    if (!OPEN_LEAD_STATUSES.includes(String(row!.status)) || (await progressStarted(id.data))) {
+      return fail(res, 409, "This order can no longer be cancelled");
+    }
+    const { rows } = await getPool().query(
+      `update public.leads
+          set status = 'cancelled', cancel_reason = $3, cancelled_at = now(), updated_at = now()
+        where id = $1 and customer_id = $2
+          and status = any($4::text[])
+          and not exists (
+            select 1 from public.vendor_status_updates su
+             where su.lead_id = public.leads.id and su.status_key = any($5::text[])
+          )
+        returning id, status, cancel_reason`,
+      [id.data, req.userId, body.data.reason, OPEN_LEAD_STATUSES, BLOCKING_PROGRESS],
+    );
+    if (!rows[0]) return fail(res, 409, "This order can no longer be cancelled");
+    return ok(res, { order: rows[0], cancellable: false });
+  }),
+);
+
+leadsRouter.post(
+  "/shop-orders/:id/cancel",
+  asyncHandler(async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) return fail(res, 400, "Invalid order id");
+    const body = CancelBody.safeParse(req.body);
+    if (!body.success) return zodFail(res, body.error);
+    await ensureOrderTrackingSchema();
+    const row = await shopById(id.data);
+    const denied = ownerFail(res, row, req.userId!);
+    if (denied) return denied;
+    if (row!.status !== "new") return fail(res, 409, "This order can no longer be cancelled");
+    const { rows } = await getPool().query(
+      `update public.shop_orders
+          set status = 'cancelled', cancel_reason = $3, cancelled_at = now(), updated_at = now()
+        where id = $1 and customer_id = $2 and status = 'new'
+        returning id, status, cancel_reason`,
+      [id.data, req.userId, body.data.reason],
+    );
+    if (!rows[0]) return fail(res, 409, "This order can no longer be cancelled");
+    return ok(res, { order: rows[0], cancellable: false });
+  }),
+);
+
+leadsRouter.post(
+  "/:id/return",
+  asyncHandler(async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) return fail(res, 400, "Invalid order id");
+    const body = ReturnBody.safeParse(req.body ?? {});
+    if (!body.success) return zodFail(res, body.error);
+    await ensureOrderTrackingSchema();
+    const row = await leadById(id.data);
+    const denied = ownerFail(res, row, req.userId!);
+    if (denied) return denied;
+    if (!DONE_STATUSES.includes(String(row!.status)) || !withinReturnWindow(row!) || (await hasReturn(id.data, req.userId!))) {
+      return fail(res, 409, "This order is not open for return or exchange");
+    }
+    try {
+      const request = await insertReturn(id.data, "lead", req.userId!, body.data.kind, body.data.reason, body.data.photo_urls ?? []);
+      return ok(res, { request }, 201);
+    } catch (err) {
+      if (isUnique(err)) return fail(res, 409, "A return or exchange request is already saved");
+      throw err;
+    }
+  }),
+);
+
+leadsRouter.post(
+  "/shop-orders/:id/return",
+  asyncHandler(async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) return fail(res, 400, "Invalid order id");
+    const body = ReturnBody.safeParse(req.body ?? {});
+    if (!body.success) return zodFail(res, body.error);
+    await ensureOrderTrackingSchema();
+    const row = await shopById(id.data);
+    const denied = ownerFail(res, row, req.userId!);
+    if (denied) return denied;
+    if (!DONE_STATUSES.includes(String(row!.status)) || !withinReturnWindow(row!) || (await hasReturn(id.data, req.userId!))) {
+      return fail(res, 409, "This order is not open for return or exchange");
+    }
+    const note = body.data.reason.trim().slice(0, 1000);
+    const updated = await getPool().query(
+      `update public.shop_orders
+          set status = 'refund_requested',
+              note = $3,
+              updated_at = now()
+        where id = $1
+          and customer_id = $2
+          and status = any($4::text[])
+        returning id, status, note`,
+      [id.data, req.userId!, note, DONE_STATUSES],
+    );
+    if (!updated.rows[0]) return fail(res, 409, "This order is not open for return or exchange");
+    try {
+      const request = await insertReturn(id.data, "shop", req.userId!, body.data.kind, body.data.reason, body.data.photo_urls ?? []);
+      return ok(res, { request, status: "refund_requested" }, 201);
+    } catch (err) {
+      if (isUnique(err)) return ok(res, { status: "refund_requested" }, 201);
+      throw err;
+    }
+  }),
+);
+
+leadsRouter.post(
+  "/:id/review",
+  asyncHandler(async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) return fail(res, 400, "Invalid order id");
+    const body = ReviewBody.safeParse(req.body);
+    if (!body.success) return zodFail(res, body.error);
+    await ensureOrderTrackingSchema();
+    const row = await leadById(id.data);
+    const denied = ownerFail(res, row, req.userId!);
+    if (denied) return denied;
+    if (!DONE_STATUSES.includes(String(row!.status))) return fail(res, 409, "You can review once the order is complete");
+    const accepted = row!.accepted_vendor_ids ?? [];
+    const vendorId = row!.customer_approved_vendor_id ?? (accepted.length === 1 ? accepted[0] : null);
+    if (!vendorId) return fail(res, 409, "No vendor to rate");
+    const review = await saveReview(id.data, vendorId, req.userId!, body.data.stars, body.data.comment ?? null);
+    return ok(res, { review, reward: null });
+  }),
+);
+
+leadsRouter.post(
+  "/shop-orders/:id/review",
+  asyncHandler(async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) return fail(res, 400, "Invalid order id");
+    const body = ReviewBody.safeParse(req.body);
+    if (!body.success) return zodFail(res, body.error);
+    await ensureOrderTrackingSchema();
+    const row = await shopById(id.data);
+    const denied = ownerFail(res, row, req.userId!);
+    if (denied) return denied;
+    if (!DONE_STATUSES.includes(String(row!.status))) return fail(res, 409, "You can review once the order is complete");
+    if (!row!.vendor_id) return fail(res, 409, "No vendor to rate");
+    const review = await saveReview(id.data, row!.vendor_id, req.userId!, body.data.stars, body.data.comment ?? null);
+    return ok(res, { review, reward: null });
+  }),
+);
 
 leadsRouter.get(
   "/:id/vendors",

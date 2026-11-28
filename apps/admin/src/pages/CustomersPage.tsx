@@ -1,156 +1,341 @@
-import { useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { Users, Mail, Phone, MapPin, ShieldCheck, Search, RefreshCw } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, asList, bool, str } from "@/lib/api";
 import { ErrorBanner } from "@/components/admin/ErrorBanner";
-import { GoldButton, GoldCard, PageHeader } from "@/components/admin/AdminLayout";
+import {
+  Banner,
+  Btn,
+  DeskTable,
+  Drawer,
+  Field,
+  Kpi,
+  KpiGrid,
+  Panel,
+  Pill,
+  TextInput,
+  inr,
+} from "@/components/admin/console-ui";
+
+type Row = Record<string, unknown>;
+type Note = { tone: "ok" | "bad"; text: string };
+type WalletKind = "coin" | "service";
+type WalletDirection = "credit" | "debit";
+
+const ORDER_KEYS = ["orders", "order_count", "orders_count", "total_orders"];
+const SPEND_KEYS = ["spend", "total_spend", "spent", "total_spent", "spent_inr", "total_spent_inr", "lifetime_spent", "lifetime_spent_inr"];
+const SOURCE_KEYS = ["source", "signup_source", "signup_method", "referral_source", "utm_source"];
+const AREA_KEYS = ["area", "locality", "city", "address"];
+
+function startOfWeek(now = new Date()) {
+  const date = new Date(now);
+  const day = date.getDay();
+  date.setHours(0, 0, 0, 0);
+  date.setDate(date.getDate() - (day === 0 ? 6 : day - 1));
+  return date.getTime();
+}
+
+function actionUserId(row: Row) {
+  return str(row.user_id);
+}
+
+function customerName(row: Row) {
+  return str(row.name).trim() || "बिना नाम";
+}
+
+function isBlocked(row: Row) {
+  return bool(row.is_blocked);
+}
+
+function rawPhone(row: Row) {
+  for (const key of ["phone", "mobile", "whatsapp"]) {
+    const text = str(row[key]).trim();
+    if (text) return text;
+  }
+  return "";
+}
+
+function maskPhone(raw: string) {
+  let digits = raw.replace(/\D/g, "");
+  if (digits.length > 10 && (digits.startsWith("91") || digits.startsWith("0"))) digits = digits.slice(-10);
+  if (digits.length >= 7) return `${digits.slice(0, 2)}${"•".repeat(digits.length - 6)}${digits.slice(-4)}`;
+  if (digits.length >= 3) return `${digits.slice(0, 1)}${"•".repeat(Math.max(2, digits.length - 1))}`;
+  return "••••";
+}
+
+function ownedText(row: Row, keys: string[]) {
+  let found = false;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(row, key)) continue;
+    found = true;
+    const text = str(row[key]).trim();
+    if (text) return { found: true, text };
+  }
+  return { found, text: "—" };
+}
+
+function ownedNumber(row: Row, keys: string[], money = false) {
+  let found = false;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(row, key)) continue;
+    found = true;
+    const raw = row[key];
+    if (raw == null || raw === "") continue;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return { found: true, text: str(raw) };
+    return { found: true, text: money ? inr(n) : n.toLocaleString("en-IN") };
+  }
+  return { found, text: "—" };
+}
+
+function spendOf(row: Row) {
+  const direct = ownedNumber(row, SPEND_KEYS, true);
+  if (direct.text !== "—") return direct.text;
+  if (!Object.prototype.hasOwnProperty.call(row, "lifetime_spent_paise")) return "—";
+  if (row.lifetime_spent_paise == null || row.lifetime_spent_paise === "") return "—";
+  const n = Number(row.lifetime_spent_paise);
+  return Number.isFinite(n) ? inr(n / 100) : "—";
+}
+
+function areaOf(row: Row) {
+  return ownedText(row, AREA_KEYS).text;
+}
+
+function createdTime(row: Row) {
+  for (const key of ["created_at", "createdAt"]) {
+    if (!Object.prototype.hasOwnProperty.call(row, key) || row[key] == null || row[key] === "") continue;
+    const time = new Date(str(row[key])).getTime();
+    if (Number.isFinite(time)) return time;
+  }
+  return null;
+}
+
+function statusPill(row: Row) {
+  if (isBlocked(row)) return { label: "ब्लॉक", tone: "rj" as const };
+  const status = str(row.status).trim();
+  if (status && status.toLowerCase() !== "active") return { label: status, tone: "pd" as const };
+  return { label: "सक्रिय", tone: "ok" as const };
+}
 
 export default function CustomersPage() {
-  const navigate = useNavigate();
-  const [q, setQ] = useState("");
+  const qc = useQueryClient();
+  const lock = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [banner, setBanner] = useState<Note | null>(null);
+  const [walletFor, setWalletFor] = useState<string | null>(null);
+  const [kind, setKind] = useState<WalletKind>("coin");
+  const [direction, setDirection] = useState<WalletDirection>("credit");
+  const [amount, setAmount] = useState("");
+  const [reason, setReason] = useState("");
+
   const query = useQuery({
     queryKey: ["admin-customers"],
-    queryFn: async () => asList(await apiFetch("/v1/admin/customers")),
+    queryFn: async () => asList(await apiFetch("/v1/admin/customers?limit=500")),
   });
 
-  const filtered = useMemo(() => {
-    const s = q.trim().toLowerCase();
-    const rows = query.data ?? [];
-    if (!s) return rows;
-    return rows.filter((c) =>
-      [c.name, c.email, c.phone, c.address, c.support_code]
-        .map((v) => String(v ?? "").toLowerCase())
-        .some((v) => v.includes(s)),
+  const rows = query.data ?? [];
+  const kpis = useMemo(() => {
+    const week = startOfWeek();
+    const createdField = rows.some(
+      (row) => Object.prototype.hasOwnProperty.call(row, "created_at") || Object.prototype.hasOwnProperty.call(row, "createdAt"),
     );
-  }, [query.data, q]);
+    const createdThisWeek = createdField
+      ? rows.filter((row) => {
+          const time = createdTime(row);
+          return time != null && time >= week;
+        }).length
+      : null;
+    return {
+      total: rows.length,
+      blocked: rows.filter(isBlocked).length,
+      withPhone: rows.filter((row) => rawPhone(row).length > 0).length,
+      createdThisWeek,
+    };
+  }, [rows]);
+
+  const walletRow = rows.find((row) => actionUserId(row) === walletFor) ?? null;
+
+  function openWallet(row: Row) {
+    const id = actionUserId(row);
+    if (!id) {
+      setBanner({ tone: "bad", text: "इस पंक्ति पर user_id नहीं है" });
+      return;
+    }
+    setWalletFor(id);
+    setKind("coin");
+    setDirection("credit");
+    setAmount("");
+    setReason("");
+    setBanner(null);
+  }
+
+  async function run(confirmMsg: string | null, task: () => Promise<void>, ok: string) {
+    if (lock.current) return;
+    lock.current = true;
+    try {
+      if (confirmMsg && !window.confirm(confirmMsg)) return;
+      setBusy(true);
+      setBanner(null);
+      await task();
+      setBanner({ tone: "ok", text: ok });
+      await qc.invalidateQueries({ queryKey: ["admin-customers"] });
+    } catch (e: unknown) {
+      setBanner({ tone: "bad", text: e instanceof Error ? e.message : "काम नहीं हुआ" });
+    } finally {
+      lock.current = false;
+      setBusy(false);
+    }
+  }
 
   return (
-    <>
-      <PageHeader
-        title="Customers"
-        subtitle={`${query.data?.length ?? 0} registered users`}
-        action={
-          <GoldButton variant="outline" onClick={() => query.refetch()} disabled={query.isFetching}>
-            <RefreshCw className={`h-3.5 w-3.5 inline mr-1.5 ${query.isFetching ? "animate-spin" : ""}`} />
-            Refresh
-          </GoldButton>
-        }
-      />
-
-      <GoldCard className="p-3 mb-4">
-        <div className="relative">
-          <Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#d4af37]/70" />
-          <input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="Search name, phone, email, support code…"
-            className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-black/30 border border-[#d4af37]/30 text-[#f5d97a] placeholder:text-[#f5d97a]/40 focus:outline-none focus:border-[#d4af37]"
-          />
-        </div>
-      </GoldCard>
-
+    <div>
+      <h2 style={{ margin: "0 0 12px", fontSize: 22 }}>ग्राहक</h2>
       {query.isError && (
-        <div className="mb-4">
+        <div style={{ marginBottom: 12 }}>
           <ErrorBanner
-            message={query.error instanceof Error ? query.error.message : "Customers load fail"}
+            message={query.error instanceof Error ? query.error.message : "ग्राहक लोड नहीं हुए"}
             onRetry={() => query.refetch()}
           />
         </div>
       )}
-
+      {banner && !walletRow && <Banner tone={banner.tone}>{banner.text}</Banner>}
+      <KpiGrid>
+        <Kpi label="कुल ग्राहक" value={query.isLoading ? "…" : kpis.total.toLocaleString("en-IN")} hint="लोड की गई सूची" />
+        <Kpi
+          label="ब्लॉक"
+          value={query.isLoading ? "…" : kpis.blocked.toLocaleString("en-IN")}
+          hint={kpis.blocked ? "रोके हुए" : "कोई ब्लॉक नहीं"}
+          hintTone={kpis.blocked ? "down" : "up"}
+        />
+        <Kpi label="फ़ोन वाला" value={query.isLoading ? "…" : kpis.withPhone.toLocaleString("en-IN")} hint="नंबर दर्ज है" />
+        <Kpi
+          label="इस हफ़्ते"
+          value={query.isLoading ? "…" : kpis.createdThisWeek == null ? "—" : kpis.createdThisWeek.toLocaleString("en-IN")}
+          hint={kpis.createdThisWeek == null ? "तारीख नहीं मिली" : "सोमवार से"}
+        />
+      </KpiGrid>
+      <div style={{ height: 12 }} />
       {query.isLoading ? (
-        <GoldCard className="p-12 text-center">
-          <p className="text-[#f5d97a]/60">Loading customers…</p>
-        </GoldCard>
-      ) : filtered.length === 0 ? (
-        <GoldCard className="p-12 text-center">
-          <Users className="h-12 w-12 text-[#d4af37]/40 mx-auto mb-4" />
-          <h3
-            className="font-display text-xl font-bold mb-2"
-            style={{
-              background: "linear-gradient(180deg, #fff8dc, #d4af37)",
-              WebkitBackgroundClip: "text",
-              WebkitTextFillColor: "transparent",
+        <div className="ko-empty">लोड हो रहा है…</div>
+      ) : (
+        <Panel title="ग्राहक सूची" aside={<span>{rows.length.toLocaleString("en-IN")}</span>}>
+          <DeskTable
+            rows={rows}
+            rowKey={(row, index) => actionUserId(row) || str(row.id, String(index))}
+            empty="अभी कोई ग्राहक नहीं है"
+            columns={[
+              { key: "name", label: "नाम", render: (row) => <b>{customerName(row)}</b> },
+              { key: "phone", label: "फ़ोन", render: (row) => (rawPhone(row) ? maskPhone(rawPhone(row)) : "—") },
+              {
+                key: "area",
+                label: "इलाका",
+                render: (row) => (
+                  <span style={{ display: "inline-block", maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {areaOf(row)}
+                  </span>
+                ),
+              },
+              { key: "orders", label: "ऑर्डर", render: (row) => ownedNumber(row, ORDER_KEYS).text },
+              { key: "spend", label: "खर्च", render: (row) => spendOf(row) },
+              { key: "source", label: "स्रोत", render: (row) => ownedText(row, SOURCE_KEYS).text },
+              {
+                key: "status",
+                label: "स्थिति",
+                render: (row) => {
+                  const pill = statusPill(row);
+                  return <Pill tone={pill.tone}>{pill.label}</Pill>;
+                },
+              },
+              {
+                key: "action",
+                label: "कार्रवाई",
+                render: (row) => {
+                  const blocked = isBlocked(row);
+                  return (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <Btn tone="dark" disabled={busy || !actionUserId(row)} onClick={() => openWallet(row)}>
+                        वॉलेट
+                      </Btn>
+                      <Btn
+                        tone={blocked ? "ghost" : "no"}
+                        disabled={busy || !actionUserId(row)}
+                        onClick={() => {
+                          const id = actionUserId(row);
+                          if (!id) {
+                            setBanner({ tone: "bad", text: "इस पंक्ति पर user_id नहीं है" });
+                            return;
+                          }
+                          const next = !blocked;
+                          void run(
+                            next ? "क्या इस ग्राहक को ब्लॉक करना है?" : "क्या इस ग्राहक को अनब्लॉक करना है?",
+                            async () => {
+                              await apiFetch(`/v1/admin/users/${id}/block`, {
+                                method: "POST",
+                                body: JSON.stringify({ blocked: next }),
+                              });
+                            },
+                            next ? "ग्राहक ब्लॉक हुआ" : "ग्राहक अनब्लॉक हुआ",
+                          );
+                        }}
+                      >
+                        {blocked ? "अनब्लॉक" : "ब्लॉक"}
+                      </Btn>
+                    </div>
+                  );
+                },
+              },
+            ]}
+          />
+        </Panel>
+      )}
+      {walletRow && (
+        <Drawer title="वॉलेट" subtitle={customerName(walletRow)} onClose={() => setWalletFor(null)}>
+          {banner && <Banner tone={banner.tone}>{banner.text}</Banner>}
+          <Field label="किसम">
+            <select className="ko-in" value={kind} onChange={(e) => setKind(e.target.value as WalletKind)}>
+              <option value="coin">सिक्का</option>
+              <option value="service">सर्विस</option>
+            </select>
+          </Field>
+          <Field label="दिशा">
+            <select className="ko-in" value={direction} onChange={(e) => setDirection(e.target.value as WalletDirection)}>
+              <option value="credit">जमा</option>
+              <option value="debit">कटाई</option>
+            </select>
+          </Field>
+          <Field label="राशि">
+            <TextInput inputMode="numeric" value={amount} autoComplete="off" onChange={(e) => setAmount(e.target.value)} />
+          </Field>
+          <Field label="कारण">
+            <TextInput maxLength={300} value={reason} onChange={(e) => setReason(e.target.value)} />
+          </Field>
+          <Btn
+            tone="orange"
+            disabled={busy}
+            onClick={() => {
+              const id = actionUserId(walletRow);
+              if (!id) return;
+              const n = Number(amount.trim());
+              if (!Number.isInteger(n) || n <= 0 || n > 10_000_000) {
+                setBanner({ tone: "bad", text: "राशि पूरा धनात्मक अंक हो (1 से 10000000)" });
+                return;
+              }
+              if (!reason.trim()) {
+                setBanner({ tone: "bad", text: "कारण लिखें" });
+                return;
+              }
+              void run(null, async () => {
+                await apiFetch(`/v1/admin/users/${id}/wallet`, {
+                  method: "POST",
+                  body: JSON.stringify({ kind, direction, amount: n, reason: reason.trim() }),
+                });
+                setWalletFor(null);
+              }, "वॉलेट अपडेट हो गया");
             }}
           >
-            {(query.data?.length ?? 0) === 0 ? "No customers yet" : "No matches"}
-          </h3>
-        </GoldCard>
-      ) : (
-        <div className="space-y-3">
-          {filtered.map((c) => {
-            const uid = str(c.user_id ?? c.id);
-            return (
-              <button
-                key={str(c.id, uid)}
-                type="button"
-                onClick={() => navigate(`/users/${uid}`)}
-                className="block w-full text-left"
-              >
-                <GoldCard className="p-4">
-                  <div className="flex items-start gap-3">
-                    <div className="h-12 w-12 rounded-full overflow-hidden border-2 border-[#d4af37]/40 flex-shrink-0 bg-gradient-to-br from-[#fff8dc] to-[#d4af37] grid place-items-center">
-                      {c.avatar_url ? (
-                        <img src={str(c.avatar_url)} alt="" className="h-full w-full object-cover" />
-                      ) : (
-                        <span className="font-display text-lg font-bold text-[#1a1a1a]">
-                          {str(c.name || c.email || "?", "?").charAt(0).toUpperCase()}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-baseline gap-2 flex-wrap">
-                        <h3 className="font-display text-base font-bold text-[#f5d97a] truncate">
-                          {str(c.name, "Unnamed customer")}
-                        </h3>
-                        {c.support_code != null && String(c.support_code) && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#d4af37]/20 text-[#d4af37] border border-[#d4af37]/40 font-mono">
-                            #{String(c.support_code)}
-                          </span>
-                        )}
-                        {bool(c.verified) && (
-                          <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                            <ShieldCheck className="h-2.5 w-2.5" /> VERIFIED
-                          </span>
-                        )}
-                        {bool(c.is_blocked) && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-red-500/15 text-red-300 border border-red-500/30">
-                            BLOCKED
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 space-y-0.5 text-xs text-[#f5d97a]/75">
-                        {!!c.email && (
-                          <div className="flex items-center gap-1.5">
-                            <Mail className="h-3 w-3" /> {str(c.email)}
-                          </div>
-                        )}
-                        {!!c.phone && (
-                          <div className="flex items-center gap-1.5">
-                            <Phone className="h-3 w-3" /> {str(c.phone)}
-                          </div>
-                        )}
-                        {!!c.address && (
-                          <div className="flex items-start gap-1.5">
-                            <MapPin className="h-3 w-3 mt-0.5 flex-shrink-0" />
-                            <span className="line-clamp-2">{str(c.address)}</span>
-                          </div>
-                        )}
-                      </div>
-                      {c.created_at != null && (
-                        <p className="text-[10px] text-[#f5d97a]/40 mt-1.5">
-                          Joined {new Date(str(c.created_at)).toLocaleString()}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                </GoldCard>
-              </button>
-            );
-          })}
-        </div>
+            वॉलेट अपडेट करें
+          </Btn>
+        </Drawer>
       )}
-    </>
+    </div>
   );
 }

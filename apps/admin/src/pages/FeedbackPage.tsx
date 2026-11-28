@@ -1,139 +1,254 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { Loader2, ExternalLink, MessageSquareWarning } from "lucide-react";
-import { apiFetch, asList, str } from "@/lib/api";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { apiFetch, asList, asRecord, str } from "@/lib/api";
 import { ErrorBanner } from "@/components/admin/ErrorBanner";
-import { GoldCard, PageHeader } from "@/components/admin/AdminLayout";
+import { Banner, Btn, Chip, Chips, DeskTable, Panel, Pill, when } from "@/components/admin/console-ui";
 
-type Row = {
-  id: string;
-  user_id: string | null;
-  reporter_role: string;
-  page_path: string | null;
-  page_title: string | null;
-  message: string;
-  screenshot_url: string | null;
-  status: string;
-  created_at: string;
-};
+function errText(error: unknown, fallback: string) {
+  return error instanceof Error ? error.message : fallback;
+}
 
-const TABS: { key: string; label: string }[] = [
-  { key: "all", label: "All" },
-  { key: "user", label: "User-Reported" },
-  { key: "vendor", label: "Vendor-Reported" },
-  { key: "technical", label: "Technical / Marketplace" },
-];
+function peopleFromStaff(data: unknown) {
+  const rec = asRecord(data);
+  const profiles = Array.isArray(rec.profiles) ? (rec.profiles as Record<string, unknown>[]) : [];
+  const staff = Array.isArray(rec.staff) ? (rec.staff as Record<string, unknown>[]) : [];
+  const rows = profiles.length ? profiles : staff;
+  const seen = new Set<string>();
+  const people: { id: string; name: string }[] = [];
+  for (const row of rows) {
+    const id = str(row.user_id || row.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    people.push({ id, name: str(row.name || row.email || row.phone, "Staff") });
+  }
+  return people;
+}
+
+function reporterName(row: Record<string, unknown>) {
+  for (const key of ["reporter_name", "name", "customer_name", "user_name", "full_name"]) {
+    const value = str(row[key]).trim();
+    if (value) return value;
+  }
+  return "";
+}
+
+function reporterPhone(row: Record<string, unknown>) {
+  for (const key of ["phone", "reporter_phone", "customer_phone", "mobile", "whatsapp"]) {
+    const value = str(row[key]).trim();
+    if (value) return value;
+  }
+  return "";
+}
+
+function maskPhone(phone: string) {
+  const digits = phone.replace(/\D/g, "");
+  if (digits.length < 6) return "••••";
+  return `${digits.slice(0, 2)}••••${digits.slice(-2)}`;
+}
+
+function telHref(phone: string) {
+  const clean = phone.replace(/[^\d+]/g, "");
+  return clean ? `tel:${clean}` : "";
+}
+
+function priorityOf(row: Record<string, unknown>): { label: string; tone: "rj" | "pd" | "su" | "bl" } {
+  const raw = str(row.severity || row.priority).trim();
+  if (!raw) return { label: "Normal", tone: "su" };
+  const value = raw.toLowerCase();
+  if (value === "h" || value === "high" || value === "urgent" || value === "critical") return { label: "Urgent", tone: "rj" };
+  if (value === "l" || value === "low") return { label: "Low", tone: "bl" };
+  if (value === "m" || value === "med" || value === "medium" || value === "normal") return { label: "Normal", tone: "pd" };
+  return { label: raw, tone: "pd" };
+}
+
+function isResolved(row: Record<string, unknown>) {
+  const status = str(row.status, "open").toLowerCase();
+  return status === "resolved" || status === "closed" || status === "fixed";
+}
+
+function safeHttp(url: string) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.toString();
+  } catch {
+    return "";
+  }
+  return "";
+}
 
 export default function FeedbackPage() {
-  const [tab, setTab] = useState("all");
-  const [statusFilter, setStatusFilter] = useState("open");
+  const qc = useQueryClient();
+  const [filter, setFilter] = useState<"open" | "resolved">("open");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
 
-  const q = useQuery({
+  const reportsQ = useQuery({
     queryKey: ["admin-table", "feedback_reports"],
-    queryFn: async () =>
-      asList(await apiFetch("/v1/admin/table/feedback_reports")).map(
-        (r): Row => ({
-          id: str(r.id),
-          user_id: r.user_id == null ? null : str(r.user_id),
-          reporter_role: str(r.reporter_role, "user"),
-          page_path: r.page_path == null ? null : str(r.page_path),
-          page_title: r.page_title == null ? null : str(r.page_title),
-          message: str(r.message),
-          screenshot_url: r.screenshot_url == null ? null : str(r.screenshot_url),
-          status: str(r.status, "open"),
-          created_at: str(r.created_at),
-        }),
-      ),
+    queryFn: async () => asList(await apiFetch("/v1/admin/table/feedback_reports?limit=500")),
+  });
+  const staffQ = useQuery({
+    queryKey: ["admin-staff-record"],
+    queryFn: async () => asRecord(await apiFetch("/v1/admin/staff")),
   });
 
-  const rows = q.data ?? [];
+  const people = peopleFromStaff(staffQ.data);
+  const rows = reportsQ.data ?? [];
   const filtered = useMemo(
-    () =>
-      rows.filter((r) => {
-        if (tab !== "all" && r.reporter_role !== tab) return false;
-        if (statusFilter !== "all" && r.status !== statusFilter) return false;
-        return true;
-      }),
-    [rows, tab, statusFilter],
+    () => rows.filter((row) => (filter === "resolved" ? isResolved(row) : !isResolved(row))),
+    [rows, filter],
   );
 
+  async function patchReport(id: string, body: Record<string, unknown>, ok: string) {
+    setBusyId(id);
+    setErr(null);
+    setNote(null);
+    try {
+      await apiFetch("/v1/admin/table/feedback_reports", {
+        method: "PATCH",
+        body: JSON.stringify({ id, ...body }),
+      });
+      setNote(ok);
+      await qc.invalidateQueries({ queryKey: ["admin-table", "feedback_reports"] });
+    } catch (error) {
+      setErr(errText(error, "Update fail"));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   return (
-    <>
-      <PageHeader title="💬 Feedback / Support" subtitle="User, vendor aur technical reports" />
-
-      <div className="flex flex-wrap gap-2 mb-3">
-        {TABS.map((t) => (
-          <button
-            key={t.key}
-            onClick={() => setTab(t.key)}
-            className={`px-3 py-1.5 rounded-full text-sm font-bold ${
-              tab === t.key ? "bg-[#d4af37] text-black" : "bg-white/5 text-[#f5d97a]/80"
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-        <select
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          className="ml-auto px-3 py-1.5 rounded-full bg-black/40 border border-[#d4af37]/30 text-[#f5d97a] text-xs"
-        >
-          <option value="all">All status</option>
-          <option value="open">Open</option>
-          <option value="in_progress">In progress</option>
-          <option value="resolved">Resolved</option>
-          <option value="closed">Closed</option>
-        </select>
-      </div>
-
-      {q.isError && (
-        <div className="mb-4">
-          <ErrorBanner
-            message={q.error instanceof Error ? q.error.message : "Feedback load fail"}
-            onRetry={() => q.refetch()}
-          />
+    <Panel title="Support tickets" aside={<span>{reportsQ.isLoading ? "Load ho raha hai" : `${filtered.length} ticket`}</span>}>
+      <Chips>
+        <Chip on={filter === "open"} onClick={() => setFilter("open")}>
+          Khule{reportsQ.isSuccess ? ` (${rows.filter((row) => !isResolved(row)).length})` : ""}
+        </Chip>
+        <Chip on={filter === "resolved"} onClick={() => setFilter("resolved")}>
+          Hal{reportsQ.isSuccess ? ` (${rows.filter((row) => isResolved(row)).length})` : ""}
+        </Chip>
+      </Chips>
+      {reportsQ.error && (
+        <div className="mb-3">
+          <ErrorBanner message={errText(reportsQ.error, "Feedback load fail")} onRetry={() => reportsQ.refetch()} />
         </div>
       )}
-
-      {q.isLoading ? (
-        <GoldCard className="p-16 grid place-items-center">
-          <Loader2 className="h-6 w-6 animate-spin text-[#d4af37]" />
-        </GoldCard>
-      ) : filtered.length === 0 ? (
-        <GoldCard className="p-12 text-center">
-          <MessageSquareWarning className="h-10 w-10 text-[#d4af37]/40 mx-auto mb-3" />
-          <p className="text-[#f5d97a]/60 text-sm">Koi feedback nahi mila.</p>
-        </GoldCard>
+      {staffQ.error && (
+        <div className="mb-3">
+          <ErrorBanner message={errText(staffQ.error, "Staff load fail")} onRetry={() => staffQ.refetch()} />
+        </div>
+      )}
+      {err && (
+        <div className="mb-3">
+          <ErrorBanner message={err} />
+        </div>
+      )}
+      {note && <Banner>{note}</Banner>}
+      {reportsQ.isLoading ? (
+        <div className="ko-empty">Reports load ho rahe hain</div>
       ) : (
-        <div className="space-y-2">
-          {filtered.map((r) => (
-            <GoldCard key={r.id} className="p-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="text-sm text-[#fff8dc] whitespace-pre-wrap">{r.message}</p>
-                  <p className="text-[11px] text-[#f5d97a]/60 mt-1">
-                    {r.reporter_role} · {r.page_title || r.page_path || "—"} ·{" "}
-                    {r.created_at ? new Date(r.created_at).toLocaleString() : ""}
-                  </p>
-                </div>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#d4af37]/20 text-[#d4af37] font-bold uppercase shrink-0">
-                  {r.status}
-                </span>
-              </div>
-              {r.screenshot_url && (
-                <a
-                  href={r.screenshot_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 mt-2 text-[11px] text-[#f5d97a]"
+        <DeskTable
+          empty={filter === "resolved" ? "Koi hal hua ticket nahi." : "Koi khula ticket nahi."}
+          rows={filtered}
+          rowKey={(row) => str(row.id)}
+          columns={[
+            {
+              key: "id",
+              label: "Id",
+              render: (row) => <span title={str(row.id)}>{str(row.id).slice(0, 8)}</span>,
+            },
+            {
+              key: "name",
+              label: "Naam",
+              render: (row) => reporterName(row) || "—",
+            },
+            {
+              key: "message",
+              label: "Message",
+              render: (row) => {
+                const shot = safeHttp(str(row.screenshot_url));
+                return (
+                  <div>
+                    <div style={{ whiteSpace: "pre-wrap" }}>{str(row.message, "—")}</div>
+                    <small style={{ color: "#7b7a88" }}>
+                      {[str(row.reporter_role), when(row.created_at)].filter((part) => part && part !== "—").join(" · ")}
+                    </small>
+                    {shot && (
+                      <div>
+                        <a href={shot} target="_blank" rel="noreferrer">
+                          Screenshot
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                );
+              },
+            },
+            {
+              key: "priority",
+              label: "Priority",
+              render: (row) => {
+                const priority = priorityOf(row);
+                return <Pill tone={priority.tone}>{priority.label}</Pill>;
+              },
+            },
+            {
+              key: "assigned_to",
+              label: "Kis ko",
+              render: (row) => {
+                const id = str(row.id);
+                const assigned = str(row.assigned_to);
+                return (
+                  <select
+                    className="ko-in"
+                    value={assigned}
+                    disabled={busyId === id || staffQ.isLoading}
+                    onChange={(event) => {
+                      void patchReport(id, { assigned_to: event.target.value || null }, "Ticket assign ho gaya.");
+                    }}
+                  >
+                    <option value="">—</option>
+                    {assigned && !people.some((person) => person.id === assigned) && (
+                      <option value={assigned}>{assigned.slice(0, 8)}</option>
+                    )}
+                    {people.map((person) => (
+                      <option key={person.id} value={person.id}>
+                        {person.name}
+                      </option>
+                    ))}
+                  </select>
+                );
+              },
+            },
+            {
+              key: "call",
+              label: "Call",
+              render: (row) => {
+                const phone = reporterPhone(row);
+                const href = telHref(phone);
+                if (!phone || !href) return "—";
+                return (
+                  <a className="ko-btn" href={href}>
+                    Call · {maskPhone(phone)}
+                  </a>
+                );
+              },
+            },
+            {
+              key: "hal",
+              label: "",
+              render: (row) => (
+                <Btn
+                  tone="ok"
+                  disabled={busyId === str(row.id) || isResolved(row)}
+                  onClick={() => patchReport(str(row.id), { status: "resolved" }, "Ticket hal ho gaya.")}
                 >
-                  <ExternalLink className="h-3 w-3" /> Screenshot
-                </a>
-              )}
-            </GoldCard>
-          ))}
-        </div>
+                  Hal
+                </Btn>
+              ),
+            },
+          ]}
+        />
       )}
-    </>
+    </Panel>
   );
 }

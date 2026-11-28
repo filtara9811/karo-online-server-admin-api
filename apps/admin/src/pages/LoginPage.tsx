@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { Shield, Mail, Lock, Loader2, ArrowLeft, Crown } from "lucide-react";
+import { Shield, Mail, Lock, Loader2, ArrowLeft } from "lucide-react";
 import { apiBase, apiFetch, extractRoles, isAdminRoles, type AdminMe } from "@/lib/api";
 import { clearLocalSession, getLocalSession, saveLocalSession, clearSupabaseAuthStorage } from "@/lib/local-session";
 import { ThemeToggle } from "@/theme";
@@ -154,12 +154,12 @@ export default function LoginPage() {
       <div
         aria-hidden
         className="gold-glow-orb absolute -top-40 -left-40 w-[420px] h-[420px] rounded-full blur-3xl"
-        style={{ background: "radial-gradient(circle, #d4af37 0%, transparent 70%)" }}
+        style={{ background: "radial-gradient(circle, #f7a531 0%, transparent 70%)" }}
       />
       <div
         aria-hidden
         className="gold-glow-orb absolute -bottom-40 -right-40 w-[420px] h-[420px] rounded-full blur-3xl"
-        style={{ background: "radial-gradient(circle, #f5d97a 0%, transparent 70%)", animationDelay: "1.6s" }}
+        style={{ background: "radial-gradient(circle, #ee6a0d 0%, transparent 70%)", animationDelay: "1.6s" }}
       />
 
       <Link
@@ -177,20 +177,16 @@ export default function LoginPage() {
       <div className="relative w-full max-w-md">
         <div className="flex flex-col items-center mb-6">
           <div
-            className="relative overflow-hidden h-16 w-16 rounded-2xl grid place-items-center mb-3 border border-[#d4af37]/40"
-            style={{
-              background: "linear-gradient(180deg, #f5d97a, #d4af37, #8b6508)",
-              boxShadow: "0 10px 40px -8px rgba(212,175,55,0.55)",
-            }}
+            className="h-16 w-16 rounded-2xl grid place-items-center mb-3 text-white font-extrabold text-2xl"
+            style={{ background: "linear-gradient(135deg, #F7A531, #EE6A0D)" }}
           >
-            <span className="gold-shine" aria-hidden />
-            <Crown className="relative z-[2] h-8 w-8 text-[#1a1208]" strokeWidth={2.2} />
+            K
           </div>
           <p className="text-[10px] uppercase tracking-[0.4em]" style={{ color: "var(--admin-muted)" }}>
             ✦ Restricted Area ✦
           </p>
-          <h1 className="font-display text-3xl font-bold mt-1 admin-title">
-            Super Admin Panel
+          <h1 className="text-3xl font-extrabold mt-1 text-[#16151d]">
+            Karo Online
           </h1>
           <p className="text-xs mt-1 tracking-wide" style={{ color: "var(--admin-muted)" }}>
             Authorized personnel only
@@ -204,8 +200,7 @@ export default function LoginPage() {
             borderColor: "var(--admin-card-border)",
           }}
         >
-          <span className="gold-shine" aria-hidden />
-          <div className="flex p-1 rounded-xl mb-5 border" style={{ borderColor: "var(--admin-card-border)", background: "var(--admin-signed-bg)" }}>
+          <div className="flex p-1 rounded-xl mb-5 border border-[#E8E9EF] bg-[#F4F5F8]">
             <button
               type="button"
               onClick={() => {
@@ -213,14 +208,10 @@ export default function LoginPage() {
                 setError(null);
                 setInfo(null);
               }}
-              className={`flex-1 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition ${
-                mode === "signin" ? "text-[#1a1208]" : "hover:opacity-80"
+              className={`flex-1 py-2 rounded-lg text-xs font-extrabold transition ${
+                mode === "signin" ? "text-white" : "text-[#5b5a68]"
               }`}
-              style={
-                mode === "signin"
-                  ? { background: "linear-gradient(180deg, #fff8dc, #f5d97a, #d4af37)" }
-                  : undefined
-              }
+              style={mode === "signin" ? { background: "linear-gradient(135deg, #F7A531, #EE6A0D)" } : undefined}
             >
               Sign In
             </button>
@@ -231,14 +222,10 @@ export default function LoginPage() {
                 setError(null);
                 setInfo(null);
               }}
-              className={`flex-1 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition ${
-                mode === "signup" ? "text-[#1a1208]" : "hover:opacity-80"
+              className={`flex-1 py-2 rounded-lg text-xs font-extrabold transition ${
+                mode === "signup" ? "text-white" : "text-[#5b5a68]"
               }`}
-              style={
-                mode === "signup"
-                  ? { background: "linear-gradient(180deg, #fff8dc, #f5d97a, #d4af37)" }
-                  : undefined
-              }
+              style={mode === "signup" ? { background: "linear-gradient(135deg, #F7A531, #EE6A0D)" } : undefined}
             >
               Request Access
             </button>
@@ -306,12 +293,12 @@ export default function LoginPage() {
             )}
 
             {error && (
-              <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+              <div className="rounded-xl border border-[#f3c0c2] bg-[#fdecec] px-3 py-2 text-xs text-[#c02a2f]">
                 {error}
               </div>
             )}
             {info && (
-              <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+              <div className="rounded-xl border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-2 text-xs text-[#166534]">
                 {info}
               </div>
             )}
@@ -319,15 +306,10 @@ export default function LoginPage() {
             <button
               type="submit"
               disabled={loading}
-              className="w-full py-3.5 rounded-xl font-display font-bold text-base text-[#1a1208] flex items-center justify-center gap-2 disabled:opacity-60 active:scale-[0.98] transition relative overflow-hidden"
-              style={{
-                background: "linear-gradient(180deg, #fff8dc 0%, #f5d97a 35%, #d4af37 100%)",
-                boxShadow:
-                  "0 10px 30px -8px rgba(212,175,55,0.6), inset 0 1px 0 rgba(255,255,255,0.5)",
-              }}
+              className="w-full py-3.5 rounded-xl font-extrabold text-base text-white flex items-center justify-center gap-2 disabled:opacity-60 active:scale-[0.98] transition"
+              style={{ background: "linear-gradient(135deg, #F7A531, #EE6A0D)" }}
             >
-              <span className="gold-shine" aria-hidden />
-              <span className="relative z-[2] flex items-center justify-center gap-2">
+              <span className="flex items-center justify-center gap-2">
               {loading ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
