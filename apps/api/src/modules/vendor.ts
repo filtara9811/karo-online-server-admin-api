@@ -603,7 +603,7 @@ vendorRouter.post(
     await requireVendor(req.userId!);
     const parsed = z.object({ items: z.array(DraftItemSchema).min(1).max(40) }).safeParse(req.body);
     if (!parsed.success) return zodFail(res, parsed.error);
-    const products = [];
+    const products: { id: unknown; name: unknown; price: unknown; category: unknown; is_active: unknown }[] = [];
     for (const item of parsed.data.items) {
       const { rows } = await q(
         `insert into public.shop_products (user_id, name, price, category, stock, is_active, badge, description)
