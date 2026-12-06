@@ -40,9 +40,11 @@ const messages: MemMessage[] = [];
 
 export function tableMissing(err: { message?: string } | null | undefined) {
   const m = (err?.message ?? "").toLowerCase();
+  if (m.includes("column ") && m.includes("does not exist")) return false;
   return (
     m.includes("schema cache") ||
-    m.includes("does not exist") ||
+    (m.includes("relation ") && m.includes("does not exist")) ||
+    (m.includes("function ") && m.includes("does not exist")) ||
     m.includes("could not find the table") ||
     m.includes("could not find the function")
   );

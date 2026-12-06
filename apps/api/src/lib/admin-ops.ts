@@ -220,13 +220,26 @@ const GATEWAY_TABLES = new Set([
   "voice_providers",
 ]);
 
+function hasSecretValue(obj: unknown): boolean {
+  if (!obj || typeof obj !== "object") return false;
+  for (const [key, val] of Object.entries(obj as Record<string, unknown>)) {
+    if (/key|secret|token|password|json|account|cred/i.test(key)) {
+      if (typeof val === "string" && val.trim().length > 0) return true;
+      if (val && typeof val === "object" && Object.keys(val as Record<string, unknown>).length > 0) return true;
+    }
+    if (key === "config" && val && typeof val === "object" && hasSecretValue(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function checkGateway(table: string, id: string) {
   if (!GATEWAY_TABLES.has(table)) return { ok: false as const, error: "Table allowed nahi" };
   const { rows } = await getPool().query(`select * from public.${table} where id = $1 limit 1`, [id]);
   const row = rows[0] as Record<string, unknown> | undefined;
   if (!row) return { ok: false as const, error: "Row nahi mili" };
-  const secretKey = Object.keys(row).find((key) => /key|secret|token|password|json/i.test(key));
-  const hasKey = secretKey ? String(row[secretKey] ?? "").trim().length > 0 : false;
+  const hasKey = hasSecretValue(row);
   return {
     ok: true as const,
     hasKey,

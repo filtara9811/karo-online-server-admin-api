@@ -100,6 +100,8 @@ const TABLE_ORDER: Record<string, string> = {
   app_settings: "key",
 };
 
+const _noUpdatedAtTables = new Set<string>();
+
 async function listTable(
   res: import("express").Response,
   sb: import("../lib/pg-client.js").DbClient,
@@ -116,13 +118,25 @@ async function listTable(
     if (orderCol) query = query.order(orderCol, { ascending: orderCol === "priority" || orderCol === "key" });
     return query;
   };
-  const requested = typeof req.query.order === "string" ? req.query.order : TABLE_ORDER[table] ?? "updated_at";
+  const requested =
+    typeof req.query.order === "string"
+      ? req.query.order
+      : TABLE_ORDER[table] ?? (_noUpdatedAtTables.has(table) ? "created_at" : "updated_at");
   let { data, error, count } = await run(requested);
   if (error && /column|does not exist|42703/i.test(error.message)) {
-    const retry = await run(null);
-    data = retry.data;
-    error = retry.error;
-    count = retry.count;
+    if (requested === "updated_at") _noUpdatedAtTables.add(table);
+    const fallbackOrder = requested === "updated_at" ? "created_at" : null;
+    const retry = await run(fallbackOrder);
+    if (retry.error && fallbackOrder !== null && /column|does not exist|42703/i.test(retry.error.message)) {
+      const retry2 = await run(null);
+      data = retry2.data;
+      error = retry2.error;
+      count = retry2.count;
+    } else {
+      data = retry.data;
+      error = retry.error;
+      count = retry.count;
+    }
   }
   if (error) {
     const { tableMissing, memTableList, filterMemLeads } = await import("../lib/memory.js");
@@ -319,12 +333,45 @@ adminRouter.get(
   "/leads",
   asyncHandler(async (req, res) => {
     const bucket = typeof req.query.bucket === "string" ? req.query.bucket : "all";
-    const { data, error } = await req.userClient!.rpc("admin_list_leads_dashboard", {
-      _bucket: bucket,
-      _limit: Number(req.query.limit) || 200,
-    });
-    if (!error) return ok(res, { leads: data ?? [], source: "rpc" });
-    return listTable(res, req.userClient!, "leads", req, ["customer_name", "customer_phone", "sub_category_name", "status"]);
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
+    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const params: unknown[] = [];
+    const where: string[] = [];
+    if (bucket === "open") {
+      where.push(`l.status in ('placed', 'searching', 'open') and coalesce(l.is_marketplace, false) = false`);
+    } else if (bucket === "marketplace") {
+      where.push(`coalesce(l.is_marketplace, false) = true and l.status <> 'fulfilled'`);
+    } else if (bucket === "fulfilled") {
+      where.push(`l.status in ('fulfilled', 'completed', 'done')`);
+    } else if (bucket === "zero") {
+      where.push(`coalesce(n.total_notifs, 0) = 0 and l.status not in ('fulfilled', 'completed', 'cancelled')`);
+    }
+    if (q) {
+      params.push(`%${q}%`);
+      const p = `$${params.length}`;
+      where.push(`(l.customer_name ilike ${p} or l.customer_phone ilike ${p} or l.sub_category_name ilike ${p} or l.status ilike ${p})`);
+    }
+    params.push(limit);
+    const limitParam = `$${params.length}`;
+    const sql = `
+      select l.*,
+             coalesce(n.total_notifs, 0)::int as notifications,
+             coalesce(n.pending_count, 0)::int as pending_count,
+             coalesce(n.rejected_count, 0)::int as rejected_count
+        from public.leads l
+        left join (
+          select lead_id,
+                 count(*) as total_notifs,
+                 count(*) filter (where status in ('sent', 'pending', 'notified')) as pending_count,
+                 count(*) filter (where status in ('rejected', 'declined', 'skipped')) as rejected_count
+            from public.lead_notifications
+           group by lead_id
+        ) n on n.lead_id = l.id
+       ${where.length ? `where ${where.join(" and ")}` : ""}
+       order by l.created_at desc
+       limit ${limitParam}`;
+    const { rows } = await getPool().query(sql, params);
+    return ok(res, { leads: rows, rows, count: rows.length, bucket, source: "postgres" });
   }),
 );
 
@@ -340,36 +387,44 @@ adminRouter.post(
       .safeParse(req.body);
     if (!parsed.success) return zodFail(res, parsed.error);
     const { action, lead_id, reason } = parsed.data;
-    const sb = req.userClient!;
+    const pool = getPool();
     if (action === "rebroadcast") {
-      const { error } = await sb.rpc("admin_rebroadcast_lead", { _lead_id: lead_id });
-      if (!error) return ok(res, { action, lead_id });
+      const { rows } = await pool.query(
+        `update public.leads
+            set status = 'placed',
+                is_marketplace = false,
+                marketplace_reason = null,
+                updated_at = now()
+          where id = $1
+          returning *`,
+        [lead_id],
+      );
+      if (!rows[0]) return fail(res, 404, "Lead not found");
+      await pool
+        .query(`update public.lead_notifications set status = 'pending', updated_at = now() where lead_id = $1 and status = 'rejected'`, [lead_id])
+        .catch(() => {});
+      return ok(res, { action, lead_id, lead: rows[0] });
     }
     if (action === "marketplace") {
-      const { error } = await sb
-        .from("leads")
-        .update({
-          is_marketplace: true,
-          marketplace_reason: reason ?? "admin",
-          marketplace_at: new Date().toISOString(),
-        })
-        .eq("id", lead_id);
-      if (!error) return ok(res, { action, lead_id });
+      const { rows } = await pool.query(
+        `update public.leads
+            set is_marketplace = true,
+                marketplace_reason = $2,
+                marketplace_at = now(),
+                updated_at = now()
+          where id = $1
+          returning *`,
+        [lead_id, reason ?? "admin"],
+      );
+      if (!rows[0]) return fail(res, 404, "Lead not found");
+      return ok(res, { action, lead_id, lead: rows[0] });
     }
-    if (action === "fulfill") {
-      const { error } = await sb.from("leads").update({ status: "fulfilled" }).eq("id", lead_id);
-      if (!error) return ok(res, { action, lead_id });
-    }
-    const { updateMemLead } = await import("../lib/memory.js");
-    const patch =
-      action === "marketplace"
-        ? { is_marketplace: true, marketplace_reason: reason ?? "admin", marketplace_at: new Date().toISOString(), status: "placed" }
-        : action === "fulfill"
-          ? { status: "fulfilled", is_marketplace: false }
-          : { status: "placed", is_marketplace: false, marketplace_reason: null };
-    const lead = updateMemLead(lead_id, patch);
-    if (!lead) return fail(res, 404, "Lead not found");
-    return ok(res, { action, lead, seeded: true });
+    const { rows } = await pool.query(
+      `update public.leads set status = 'fulfilled', is_marketplace = false, updated_at = now() where id = $1 returning *`,
+      [lead_id],
+    );
+    if (!rows[0]) return fail(res, 404, "Lead not found");
+    return ok(res, { action, lead_id, lead: rows[0] });
   }),
 );
 
@@ -584,17 +639,27 @@ adminRouter.patch(
     const id = (typeof req.query.id === "string" ? req.query.id : body.id) as string | undefined;
     if (!id) return fail(res, 400, "id required");
     const { id: _id, ...patch } = body;
-    const { data, error } = await req.userClient!
+    const withTs = _noUpdatedAtTables.has(table)
+      ? patch
+      : { ...patch, updated_at: new Date().toISOString() };
+    let { data, error } = await req.userClient!
       .from(table)
-      .update({ ...patch, updated_at: new Date().toISOString() })
+      .update(withTs)
       .eq("id", id)
       .select("*")
       .maybeSingle();
-    if (error) {
-      const { tableMissing, memTableUpdate } = await import("../lib/memory.js");
-      if (tableMissing(error)) return ok(res, { row: memTableUpdate(table, id, patch), seeded: true });
-      return fail(res, 400, error.message);
+    if (error && /column\s+"updated_at".*does not exist/i.test(error.message)) {
+      _noUpdatedAtTables.add(table);
+      const retry = await req.userClient!
+        .from(table)
+        .update(patch)
+        .eq("id", id)
+        .select("*")
+        .maybeSingle();
+      data = retry.data;
+      error = retry.error;
     }
+    if (error) return fail(res, 400, error.message);
     return ok(res, { row: data });
   }),
 );

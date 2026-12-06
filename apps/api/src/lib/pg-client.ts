@@ -506,9 +506,19 @@ async function execute(state: QueryState) {
 export function createPgClient(): DbClient {
   return {
     from: (table: string) => makeQuery(table),
-    rpc: async (name: string, _args?: Record<string, unknown>) => {
+    rpc: async (name: string, args?: Record<string, unknown>) => {
       try {
-        const res = await getPool().query(`select public.${ident(name)}() as data`);
+        const entries = Object.entries(args ?? {}).filter(([, v]) => v !== undefined);
+        if (entries.length === 0) {
+          const res = await getPool().query(`select public.${ident(name)}() as data`);
+          return { data: res.rows[0]?.data ?? null, error: null };
+        }
+        const params: unknown[] = [];
+        const callArgs = entries.map(([k, v]) => {
+          params.push(v);
+          return `${ident(k)} => $${params.length}`;
+        });
+        const res = await getPool().query(`select public.${ident(name)}(${callArgs.join(", ")}) as data`, params);
         return { data: res.rows[0]?.data ?? null, error: null };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

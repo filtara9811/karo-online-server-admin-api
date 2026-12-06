@@ -8,12 +8,14 @@ import { acceptLeadForVendor, distanceSql, rejectLeadForVendor } from "../lib/ve
 import { pickProvider, quote } from "../lib/payments.js";
 import { ChatError, chatContext, recordProgress } from "../lib/chat.js";
 import { listKyc, submitKyc } from "../lib/kyc.js";
+import { vendorBooksRouter } from "./vendor-books.js";
 
 export const vendorRouter = Router();
 vendorRouter.use(requireAuth);
 vendorRouter.use((_req, _res, next) => {
   ensureVendorSchema().then(() => next(), next);
 });
+vendorRouter.use(vendorBooksRouter);
 
 const q = (sql: string, params: unknown[] = []) => getPool().query(sql, params);
 const uuid = z.string().uuid();

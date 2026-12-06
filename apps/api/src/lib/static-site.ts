@@ -18,6 +18,7 @@ function webDist() {
     path.resolve(process.cwd(), "public"),
     path.resolve(here, "../../../../apps/web/dist"),
     path.resolve(process.cwd(), "../web/dist"),
+    path.resolve(process.cwd(), "apps/web/dist"),
     path.resolve(process.cwd(), "../../apps/web/dist"),
   );
 }
@@ -28,6 +29,7 @@ function adminDist() {
     path.resolve(process.cwd(), "public/admin"),
     path.resolve(here, "../../../../apps/admin/dist"),
     path.resolve(process.cwd(), "../admin/dist"),
+    path.resolve(process.cwd(), "apps/admin/dist"),
     path.resolve(process.cwd(), "../../apps/admin/dist"),
   );
 }
@@ -79,18 +81,49 @@ async function sendWebIndex(req: Request, res: Response, indexPath: string) {
   res.send(html);
 }
 
+const ADMIN_STATIC_EXT =
+  /\.(?:js|mjs|cjs|css|map|svg|ico|png|jpe?g|gif|webp|avif|woff2?|ttf|eot|json|webmanifest|txt|xml)$/i;
+
+function createLazyAdminStatic() {
+  let cachedDir: string | null = null;
+  let cachedStatic: express.RequestHandler | null = null;
+
+  const resolve = () => {
+    const dir = adminDist();
+    if (dir !== cachedDir) {
+      cachedDir = dir;
+      cachedStatic = dir
+        ? express.static(dir, { index: false, maxAge: 0, etag: false, lastModified: false })
+        : null;
+      if (dir) {
+        console.log(`[karo-api] admin UI  ${dir}  → /admin`);
+      }
+    }
+    return { dir: cachedDir, handler: cachedStatic };
+  };
+
+  resolve();
+  return resolve;
+}
+
 export function mountStaticSites(app: Express) {
-  const admin = adminDist();
+  const resolveAdmin = createLazyAdminStatic();
   const web = webDist();
 
-  if (admin) {
-    app.use("/admin", express.static(admin, { index: false, maxAge: 0, etag: false, lastModified: false }));
-    app.get(/^\/admin(?:\/.*)?$/, (_req, res) => {
-      res.setHeader("Cache-Control", "no-store");
-      res.sendFile(path.join(admin, "index.html"));
-    });
-    console.log(`[karo-api] admin UI  ${admin}  → /admin`);
-  }
+  app.use("/admin", (req, res, next) => {
+    const { handler } = resolveAdmin();
+    if (!handler) return next();
+    handler(req, res, next);
+  });
+  app.get(/^\/admin(?:\/.*)?$/, (req, res, next) => {
+    const { dir } = resolveAdmin();
+    if (!dir) return next();
+    if (req.path.startsWith("/admin/assets/") || ADMIN_STATIC_EXT.test(req.path)) {
+      return next();
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.sendFile(path.join(dir, "index.html"));
+  });
 
   if (web) {
     app.use(express.static(web, { index: false, maxAge: "1h" }));

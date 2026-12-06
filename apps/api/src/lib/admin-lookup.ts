@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { DbClient } from "./pg-client.js";
+import { getPool, type DbClient } from "./pg-client.js";
 import { tryServiceRole } from "./supabase.js";
 
 const onlyDigits = (s: string) => s.replace(/\D/g, "");
@@ -147,16 +147,51 @@ export async function updateVendorProfile(
   return { ok: true };
 }
 
-export async function adjustWallet(sb: DbClient, userId: string, data: z.infer<typeof WalletSchema>) {
-  const { data: res, error } = await sb.rpc("admin_adjust_wallet", {
-    _user_id: userId,
-    _kind: data.kind,
-    _direction: data.direction,
-    _amount: data.amount,
-    _reason: data.reason,
-  });
-  if (error) throw new Error(error.message);
-  return res;
+export async function adjustWallet(_sb: DbClient, userId: string, data: z.infer<typeof WalletSchema>) {
+  const delta = data.direction === "credit" ? data.amount : -data.amount;
+  const isCoin = data.kind === "coin";
+  const pool = getPool();
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    await client.query(
+      `insert into public.vendor_wallets (vendor_id, balance_inr, leadx_coins, updated_at)
+       values ($1, 0, 0, now())
+       on conflict (vendor_id) do nothing`,
+      [userId],
+    );
+    const col = isCoin ? "leadx_coins" : "balance_inr";
+    const { rows: updated } = await client.query(
+      `update public.vendor_wallets
+          set ${col} = greatest(0, coalesce(${col}, 0) + $2),
+              updated_at = now()
+        where vendor_id = $1
+        returning *`,
+      [userId, delta],
+    );
+    const wallet = updated[0] ?? null;
+    await client.query(
+      `insert into public.wallet_transactions
+         (vendor_id, user_id, amount_inr, coins, direction, wallet_kind, kind, description, status, provider, created_at)
+       values ($1, $1, $2, $3, $4, $5, $6, $7, 'success', 'admin', now())`,
+      [
+        userId,
+        isCoin ? 0 : data.amount,
+        isCoin ? data.amount : 0,
+        data.direction,
+        data.kind,
+        data.direction,
+        data.reason,
+      ],
+    );
+    await client.query("commit");
+    return { ok: true, wallet, delta };
+  } catch (err) {
+    await client.query("rollback").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function setUserBlock(sb: DbClient, userId: string, blocked: boolean) {
@@ -185,18 +220,30 @@ export async function setVendorApproval(sb: DbClient, userId: string, approved: 
 }
 
 export async function setKycStatus(
-  sb: DbClient,
+  _sb: DbClient,
   kycId: string,
   status: "approved" | "rejected" | "pending",
   notes?: string,
 ) {
-  const { error } = await sb.rpc("admin_set_kyc_status", {
-    _kyc_id: kycId,
-    _status: status,
-    _notes: notes ?? null,
-  });
-  if (error) throw new Error(error.message);
-  return { ok: true };
+  const pool = getPool();
+  const { rows } = await pool.query(
+    `update public.kyc_verifications
+        set status = $2,
+            rejection_reason = case when $2 = 'rejected' then coalesce($3, rejection_reason) else null end,
+            reviewed_at = case when $2 in ('approved', 'rejected') then now() else null end,
+            updated_at = now()
+      where id = $1
+      returning id, user_id, status`,
+    [kycId, status, notes ?? null],
+  );
+  const row = rows[0];
+  if (!row) throw new Error("KYC record not found");
+  if (status === "approved" && row.user_id) {
+    await pool
+      .query(`update public.vendors set verified = true, updated_at = now() where user_id = $1`, [row.user_id])
+      .catch(() => {});
+  }
+  return { ok: true, row };
 }
 
 export async function getAdminStats(sb: DbClient) {
@@ -287,7 +334,10 @@ export const ADMIN_CRUD_TABLES = [
   "digital_shops",
   "shop_products",
   "shop_orders",
+  "shop_invoices",
   "shop_visits",
+  "khata_entries",
+  "kharcha_entries",
   "qr_campaigns",
   "vendor_programs",
   "vendor_program_joins",

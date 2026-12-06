@@ -185,6 +185,26 @@ vendorShopRouter.post(
   }),
 );
 
+vendorShopRouter.post(
+  "/products/publish-all",
+  guard(async (req, res) => {
+    const uid = req.userId!;
+    await requireVendor(uid);
+    const { rows } = await q(
+      `update public.shop_products
+          set is_active = true,
+              stock = case when coalesce(stock, 0) <= 0 then 10 else stock end,
+              badge = case when badge = 'Draft' then null else badge end,
+              updated_at = now()
+        where user_id = $1
+          and (coalesce(is_active, false) = false or coalesce(stock, 0) <= 0)
+        returning id`,
+      [uid],
+    );
+    return ok(res, { published: rows.length });
+  }),
+);
+
 vendorShopRouter.patch(
   "/products/:id",
   guard(async (req, res) => {

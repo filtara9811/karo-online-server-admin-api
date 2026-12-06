@@ -520,10 +520,19 @@ function ensureOrderTrackingSchema() {
 async function applyOrderTrackingSchema() {
   await ensureVendorSchema();
   const pool = getPool();
+  const runDdl = async (sql: string) => {
+    try {
+      await pool.query(sql);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/must be owner|permission denied|already exists/i.test(msg)) return;
+      throw err;
+    }
+  };
   for (const col of TRACK_COLS) {
-    await pool.query(`alter table public.leads add column if not exists ${col}`);
+    await runDdl(`alter table public.leads add column if not exists ${col}`);
   }
-  await pool.query(
+  await runDdl(
     `create table if not exists public.order_return_requests (
       id uuid primary key default gen_random_uuid(),
       order_id uuid not null,
@@ -536,18 +545,14 @@ async function applyOrderTrackingSchema() {
       created_at timestamptz not null default now()
     )`,
   );
-  await pool.query(
+  await runDdl(
     `create unique index if not exists order_return_requests_order_uidx on public.order_return_requests (order_id)`,
   );
-  await pool.query(
+  await runDdl(
     `create index if not exists order_return_requests_customer_idx on public.order_return_requests (customer_id, created_at desc)`,
   );
-  try {
-    for (const col of TRACK_COLS) {
-      await pool.query(`alter table public.shop_orders add column if not exists ${col}`);
-    }
-  } catch (err) {
-    console.warn("[leads] shop order columns", err instanceof Error ? err.message : "unavailable");
+  for (const col of TRACK_COLS) {
+    await runDdl(`alter table public.shop_orders add column if not exists ${col}`);
   }
 }
 

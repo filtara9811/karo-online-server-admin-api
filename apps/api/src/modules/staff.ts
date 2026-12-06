@@ -58,6 +58,8 @@ function ensureStaffLocationColumns() {
     .then(
       () => undefined,
       (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/must be owner|permission denied|already exists/i.test(msg)) return undefined;
         locationColumns = null;
         throw err;
       },
