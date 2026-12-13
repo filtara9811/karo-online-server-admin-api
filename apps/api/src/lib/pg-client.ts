@@ -23,12 +23,12 @@ export function getPool() {
     pool = new Pool({
       connectionString,
       ssl: { rejectUnauthorized: false },
-      // Local + DigitalOcean shared plans run out of slots fast if every process opens 8.
-      max: serverless ? 2 : Number(process.env.PG_POOL_MAX || 3),
-      connectionTimeoutMillis: 15_000,
-      idleTimeoutMillis: serverless ? 5_000 : 20_000,
-      allowExitOnIdle: serverless,
-      keepAlive: true,
+      // DO basic plans often allow ~22–25 slots; Vercel fan-out exhausts them fast.
+      max: serverless ? 1 : Number(process.env.PG_POOL_MAX || 2),
+      connectionTimeoutMillis: 8_000,
+      idleTimeoutMillis: serverless ? 1_000 : 10_000,
+      allowExitOnIdle: true,
+      keepAlive: !serverless,
       keepAliveInitialDelayMillis: 10_000,
     });
     pool.on("error", (err: Error) => {

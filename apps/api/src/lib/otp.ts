@@ -825,7 +825,13 @@ export async function finalizeCustomerRegistration(data: z.infer<typeof Finalize
     .order("verified_at", { ascending: false })
     .limit(1);
   const skipOtpTable = !!otpErr && tableMissing(otpErr);
-  if (otpErr && !skipOtpTable) return { ok: false as const, error: "Could not check the OTP" };
+  if (otpErr && !skipOtpTable) {
+    const msg = String((otpErr as { message?: string }).message ?? otpErr);
+    if (/connection slots|too many clients|remaining connection/i.test(msg)) {
+      return { ok: false as const, error: "Server is busy — wait a moment and try again" };
+    }
+    return { ok: false as const, error: "Could not check the OTP" };
+  }
   if (!skipOtpTable) {
     const verifiedRow = verifiedRows?.[0];
     if (!verifiedRow) return { ok: false as const, error: "Verify your mobile number with the OTP first" };
