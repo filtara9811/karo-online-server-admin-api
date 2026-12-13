@@ -51,6 +51,14 @@ function hash(code: string, phone: string) {
   return createHash("sha256").update(`${phone}:${code}:karoonline`).digest("hex");
 }
 
+/**
+ * Temporary testing code for every phone, including production.
+ * Remove this once app testing is finished — anyone can sign in with it.
+ */
+function fixedTestOtp(): string | null {
+  return "1234";
+}
+
 async function lookupTestAccount(phone: string) {
   const admin = dbClient();
   const { data, error } = await admin
@@ -554,6 +562,20 @@ export async function sendOtp(data: z.infer<typeof SendOtpSchema>, opts?: { expo
   }
 
   const admin = tryServiceRole();
+  const fixed = fixedTestOtp();
+  if (fixed) {
+    const { rememberOtp } = await import("./memory.js");
+    rememberOtp(phone, fixed);
+    if (admin) {
+      await admin.from("otp_codes").delete().eq("phone", phone).is("verified_at", null);
+      await admin.from("otp_codes").insert({
+        phone,
+        code_hash: hash(fixed, phone),
+        provider: "test_bypass",
+      });
+    }
+    return { ok: true, test_mode: true, seeded: true, otp_code: fixed, channel: data.channel ?? "sms" };
+  }
   if (!admin) {
     return sendOtpWithoutServiceRole(data);
   }
@@ -722,6 +744,12 @@ export async function verifyOtp(data: z.infer<typeof VerifySchema>) {
   const code = data.code;
   const { checkMemOtp, DEV_OTP } = await import("./memory.js");
   const admin = tryServiceRole();
+  const fixed = fixedTestOtp();
+  if (fixed && code === fixed) {
+    if (!admin) return { ok: true as const, test_mode: true, seeded: true, memory: true };
+    const session = await issuePhoneSession(phone);
+    return { ok: true as const, test_mode: true, seeded: true, ...session };
+  }
   if (!admin) {
     if (code !== DEV_OTP && !checkMemOtp(phone, code)) {
       return { ok: false as const, error: "Wrong OTP" };
