@@ -747,6 +747,8 @@ export async function verifyOtp(data: z.infer<typeof VerifySchema>) {
   const fixed = fixedTestOtp();
   if (fixed && code === fixed) {
     if (!admin) return { ok: true as const, test_mode: true, seeded: true, memory: true };
+    // Profile submit (/register) requires a verified otp_codes row — mark it here.
+    await markLatestOtpVerified(phone);
     const session = await issuePhoneSession(phone);
     return { ok: true as const, test_mode: true, seeded: true, ...session };
   }
