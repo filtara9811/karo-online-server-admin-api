@@ -547,7 +547,7 @@ async function sendOtpWithoutServiceRole(data: z.infer<typeof SendOtpSchema>) {
   };
 }
 
-export async function sendOtp(data: z.infer<typeof SendOtpSchema>) {
+export async function sendOtp(data: z.infer<typeof SendOtpSchema>, opts?: { exposeCode?: boolean }) {
   const phone = data.phone;
   if (phone.length !== 10) {
     return { ok: false, error: "Invalid 10-digit mobile number" };
@@ -662,7 +662,13 @@ export async function sendOtp(data: z.infer<typeof SendOtpSchema>) {
         await logSystem("sms", gateway.provider, "success", "WhatsApp failed — SMS fallback delivered", {
           phone_last4: phone.slice(-4),
         });
-        return { ok: true, test_mode: false, channel: "sms" as const, fallback: true };
+        return {
+          ok: true,
+          test_mode: false,
+          channel: "sms" as const,
+          fallback: true,
+          ...(opts?.exposeCode ? { otp_code: code } : {}),
+        };
       }
       return { ok: false, error: smsResult.error ?? result.error ?? "OTP delivery failed" };
     }
@@ -694,7 +700,12 @@ export async function sendOtp(data: z.infer<typeof SendOtpSchema>) {
       provider_response: asJson(result.raw),
     },
   );
-  return { ok: true, test_mode: false, channel: channelUsed };
+  return {
+    ok: true,
+    test_mode: false,
+    channel: channelUsed,
+    ...(opts?.exposeCode ? { otp_code: code } : {}),
+  };
   } catch (e) {
     const { rememberOtp, DEV_OTP, tableMissing } = await import("./memory.js");
     const msg = e instanceof Error ? e.message : String(e);

@@ -134,7 +134,10 @@ authRouter.post(
   asyncHandler(async (req, res) => {
     const parsed = SendOtpSchema.safeParse(req.body);
     if (!parsed.success) return zodFail(res, parsed.error);
-    const result = await sendOtp(parsed.data);
+    // The shop app shows the code in a toast while developing. Production must
+    // only deliver it by SMS or WhatsApp, even if the client sends this header.
+    const exposeCode = req.get("x-karo-client") === "shop" && process.env.NODE_ENV !== "production";
+    const result = await sendOtp(parsed.data, { exposeCode });
     const sendError = "error" in result ? String(result.error ?? "OTP send failed") : "OTP send failed";
     return result.ok ? ok(res, result) : fail(res, 400, sendError, result);
   }),
