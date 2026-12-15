@@ -15,13 +15,21 @@ export async function processExpiredLeadNotifications() {
   await ensureVendorSchema();
   const pool = getPool();
   const { rows } = await pool.query(
-    `select id, lead_id, vendor_id from public.lead_notifications
-      where status = 'pending' and auto_accept_at is not null and auto_accept_at <= now()
-      order by auto_accept_at asc limit 200`,
+    `select n.id, n.lead_id, n.vendor_id, coalesce(v.auto_accept_leads, false) as auto_accept
+       from public.lead_notifications n
+       left join public.vendors v on v.user_id = n.vendor_id
+      where n.status = 'pending' and n.auto_accept_at is not null and n.auto_accept_at <= now()
+      order by n.auto_accept_at asc limit 200`,
   );
   let accepted = 0;
   let expired = 0;
   for (const n of rows) {
+    if (!n.auto_accept) {
+      // The 15-second window only ends the ring. The offer stays in the inbox
+      // and no credits are taken unless the vendor turned on auto-accept.
+      await pool.query(`update public.lead_notifications set auto_accept_at = null where id = $1 and status = 'pending'`, [n.id]);
+      continue;
+    }
     try {
       const res = await acceptLeadForVendor(n.lead_id, n.vendor_id, { auto: true });
       if (res.ok) {

@@ -28,6 +28,8 @@ const STATEMENTS = [
     "gallery_urls text[] default '{}'",
     "cover_video_url text",
     "shop_bio text",
+    // JSON map of join-seller picks: { "svc|Repair": ["TV repair","AC repair"], ... }
+    "join_selections jsonb default '{}'::jsonb",
     "instagram text",
     "facebook text",
     "website text",
@@ -73,12 +75,13 @@ const STATEMENTS = [
   `alter table public.lead_messages add column if not exists read_at timestamptz`,
 
   ...[
-    "leadx_coins int default 0",
+    "leadx_coins int default 1000",
     "leads_total int default 0",
     "leads_used int default 0",
     "lifetime_coins_purchased int default 0",
     "lifetime_coins_used int default 0",
   ].map((c) => `alter table public.vendor_wallets add column if not exists ${c}`),
+  `alter table public.vendor_wallets alter column leadx_coins set default 1000`,
 
   ...[
     "direction text",
@@ -406,12 +409,36 @@ const STATEMENTS = [
     status text default 'open',
     ref_id uuid,
     created_at timestamptz default now())`,
+  `create table if not exists public.lead_activity (
+    id uuid primary key default gen_random_uuid(),
+    lead_id uuid not null,
+    event text not null,
+    actor_id uuid,
+    actor_role text,
+    message text,
+    meta jsonb default '{}'::jsonb,
+    created_at timestamptz default now())`,
+  `create index if not exists lead_activity_lead_idx on public.lead_activity (lead_id, created_at)`,
   `create index if not exists staff_desk_task_idx on public.staff_desk_items (task_id, created_at desc)`,
   `alter table public.vendors add column if not exists staff_first_order_paid boolean default false`,
   `alter table public.vendor_reviews add column if not exists hidden boolean default false`,
 
   `alter table public.vendors add column if not exists onboarded_by_staff_id uuid`,
   `alter table public.vendors add column if not exists staff_bonus_paid boolean default false`,
+
+  // Feedback desk — category-change requests from My Services land here.
+  `create table if not exists public.feedback_reports (
+    id uuid primary key default gen_random_uuid(),
+    user_id uuid,
+    message text,
+    created_at timestamptz default now())`,
+  ...[
+    "status text default 'open'",
+    "priority text default 'normal'",
+    "reporter_role text",
+    "assigned_to uuid",
+    "screenshot_url text",
+  ].map((c) => `alter table public.feedback_reports add column if not exists ${c}`),
 ];
 
 let applied: Promise<void> | null = null;

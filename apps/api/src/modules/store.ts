@@ -8,6 +8,7 @@ import { ensureVendorSchema } from "../lib/apply-vendor-schema.js";
 import { ensureShopSlug, notifyNewOrder, shopUrl, withTx } from "../lib/shop.js";
 import { vendorIdForCode } from "../lib/vendor-visits.js";
 import { ChatError, chatContext, displayName, insertMessage } from "../lib/chat.js";
+import { logLeadActivity } from "../lib/lead-activity.js";
 
 /** Public vendor shop page (`/s/:code`): profile, products, ordering, and product questions that open a chat. */
 export const storeRouter = Router();
@@ -340,6 +341,9 @@ storeRouter.post(
     }
     const text = parsed.data.message?.trim() || (product ? `Hi, is ${product.name} available?` : `Hi, I have a question about your shop.`);
     await insertMessage(ctx, { kind: "text", body: text });
+    await logLeadActivity(leadId, "enquiry", product ? "Customer asked about a product" : "Customer sent a shop enquiry", {
+      product: product ? String(product.name ?? "") : null,
+    }, { id: me, role: "customer" });
     return ok(res, { lead_id: leadId, peer_id: vid, vendor_name: await displayName(vid, "vendor") }, 201);
   }),
 );

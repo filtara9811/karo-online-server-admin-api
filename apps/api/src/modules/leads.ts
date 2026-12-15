@@ -4,6 +4,7 @@ import { asyncHandler, fail, ok, serviceUnavailable, zodFail } from "../lib/resp
 import { hasServiceRole } from "../config/env.js";
 import { getServiceRoleClient } from "../lib/supabase.js";
 import { requireAuth } from "../middleware/auth.js";
+import { logLeadActivity } from "../lib/lead-activity.js";
 import { acceptLeadForVendor, distanceSql, matchLeadToVendors, rejectLeadForVendor } from "../lib/vendor-leads.js";
 import { getPool } from "../lib/pg-client.js";
 import { ensureVendorSchema } from "../lib/apply-vendor-schema.js";
@@ -69,6 +70,10 @@ leadsRouter.post(
     await ensureVendorSchema();
     const { data, error } = await sb.from("leads").insert(row).select("*").single();
     if (!error && data) {
+      await logLeadActivity(data.id, "created", `Customer sent a ${row.sub_category_name} request`, {
+        source: row.source,
+        items: row.item_names,
+      }, { id: req.userId, role: "customer" });
       const match = await matchLeadToVendors(data.id).catch((err) => {
         console.warn("[leads] match", err instanceof Error ? err.message : err);
         return { notified: 0, auto_accepted: 0 };
@@ -112,7 +117,10 @@ leadsRouter.post(
     if (!parsed.success) return fail(res, 400, "Invalid lead id");
     AcceptSchema.parse(req.body ?? {});
     const result = await acceptLeadForVendor(parsed.data, req.userId!);
-    if (!result.ok) return fail(res, result.reason === "not_a_vendor" ? 403 : 409, result.reason, result);
+    if (!result.ok) {
+      await logLeadActivity(parsed.data, "accept_failed", `Vendor could not accept: ${result.reason}`, result, { id: req.userId, role: "vendor" });
+      return fail(res, result.reason === "not_a_vendor" ? 403 : 409, result.reason, result);
+    }
     return ok(res, { result });
   }),
 );

@@ -51,12 +51,9 @@ function hash(code: string, phone: string) {
   return createHash("sha256").update(`${phone}:${code}:karoonline`).digest("hex");
 }
 
-/**
- * Temporary testing code for every phone, including production.
- * Remove this once app testing is finished — anyone can sign in with it.
- */
+/** No shared code. A login OTP is the one sent by SMS to that phone. */
 function fixedTestOtp(): string | null {
-  return "1234";
+  return null;
 }
 
 async function lookupTestAccount(phone: string) {
@@ -521,13 +518,13 @@ async function deliverOtp(
 }
 
 async function sendOtpWithoutServiceRole(data: z.infer<typeof SendOtpSchema>) {
-  const { rememberOtp, DEV_OTP } = await import("./memory.js");
+  const { rememberOtp } = await import("./memory.js");
   const phone = data.phone;
   try {
     const testAccount = await lookupTestAccount(phone);
     if (testAccount) {
       rememberOtp(phone, testAccount.otp_code);
-      return { ok: true, test_mode: true, test_account: true, otp_code: testAccount.otp_code };
+      return { ok: true, test_mode: true, test_account: true };
     }
   } catch {
     /* anon read may be blocked */
@@ -545,14 +542,7 @@ async function sendOtpWithoutServiceRole(data: z.infer<typeof SendOtpSchema>) {
     };
   }
 
-  rememberOtp(phone, DEV_OTP);
-  return {
-    ok: true,
-    test_mode: true,
-    seeded: true,
-    otp_code: DEV_OTP,
-    channel: data.channel ?? "sms",
-  };
+  return { ok: false, error: delivered.error ?? "OTP could not be sent. Try again." };
 }
 
 export async function sendOtp(data: z.infer<typeof SendOtpSchema>, opts?: { exposeCode?: boolean }) {
@@ -597,7 +587,7 @@ export async function sendOtp(data: z.infer<typeof SendOtpSchema>, opts?: { expo
       test_account: true,
       otp_length: testAccount.otp_code.length,
     });
-    return { ok: true, test_mode: true, test_account: true, otp_code: testAccount.otp_code };
+    return { ok: true, test_mode: true, test_account: true };
   }
 
   const wantsWhatsApp = data.channel === "whatsapp";
@@ -742,7 +732,7 @@ export async function sendOtp(data: z.infer<typeof SendOtpSchema>, opts?: { expo
 export async function verifyOtp(data: z.infer<typeof VerifySchema>) {
   const phone = data.phone;
   const code = data.code;
-  const { checkMemOtp, DEV_OTP } = await import("./memory.js");
+  const { checkMemOtp } = await import("./memory.js");
   const admin = tryServiceRole();
   const fixed = fixedTestOtp();
   if (fixed && code === fixed) {
@@ -753,9 +743,7 @@ export async function verifyOtp(data: z.infer<typeof VerifySchema>) {
     return { ok: true as const, test_mode: true, seeded: true, ...session };
   }
   if (!admin) {
-    if (code !== DEV_OTP && !checkMemOtp(phone, code)) {
-      return { ok: false as const, error: "Wrong OTP" };
-    }
+    if (!checkMemOtp(phone, code)) return { ok: false as const, error: "Wrong OTP" };
     return { ok: true as const, test_mode: true, seeded: true, memory: true };
   }
   try {

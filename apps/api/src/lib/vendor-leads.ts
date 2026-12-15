@@ -1,5 +1,6 @@
 import { getPool } from "./pg-client.js";
 import { ensureVendorSchema } from "./apply-vendor-schema.js";
+import { logLeadActivity } from "./lead-activity.js";
 import { recordVendorVisit } from "./vendor-visits.js";
 import { sendLeadPushToVendorInternal } from "./push.js";
 
@@ -115,6 +116,11 @@ export async function acceptLeadForVendor(leadId: string, vendorId: string, opts
       [leadId, vendorId, Boolean(opts.auto), lead.sub_category_name ?? null],
     );
     await client.query("commit");
+    await logLeadActivity(leadId, opts.auto ? "auto_accepted" : "accepted", `Vendor accepted and ${cost} credits were used`, {
+      coins: cost,
+      coins_left: have - cost,
+      auto: Boolean(opts.auto),
+    }, { id: vendorId, role: "vendor" });
     void import("./staff-ops.js").then((m) => m.payStaffFirstOrderBonus(vendorId)).catch(() => null);
     void recordVendorVisit({
       vendorId,
@@ -142,6 +148,7 @@ export async function rejectLeadForVendor(leadId: string, vendorId: string, reas
      returning *`,
     [leadId, vendorId, reason],
   );
+  await logLeadActivity(leadId, "rejected", "Vendor declined the request", { reason }, { id: vendorId, role: "vendor" });
   return rows[0];
 }
 
@@ -163,12 +170,38 @@ export async function findVendorsForLead(leadId: string) {
               join public.vendors mv on mv.user_id = m.vendor_id, l
              where coalesce(m.is_active, true) and ci.category_id = l.sub_category_id
                and coalesce(mv.is_blocked, false) = false
-               and coalesce(mv.status, 'active') in ('active', 'approved'))
+               and coalesce(mv.status, 'active') in ('active', 'approved', 'pending')),
+          picked as (
+            select v.user_id
+              from public.vendors v, l
+             where l.sub_category_id is not null
+               and exists (
+                 select 1
+                   from jsonb_each(coalesce(v.join_selections, '{}'::jsonb)) choice
+                   left join lateral jsonb_array_elements_text(
+                     case when jsonb_typeof(choice.value) = 'array' then choice.value else '[]'::jsonb end
+                   ) pick(name) on true
+                  where lower(split_part(choice.key, '|', 2)) = lower(coalesce(l.sub_category_name, ''))
+                     or lower(coalesce(pick.name, '')) = lower(coalesce(l.sub_category_name, ''))
+                     or lower(coalesce(pick.name, '')) in (
+                       select lower(item) from unnest(coalesce(l.item_names, '{}'::text[])) item
+                     )
+                     or exists (
+                       select 1 from public.categories c
+                        where c.id = l.sub_category_id
+                          and lower(c.name) = lower(split_part(choice.key, '|', 2))
+                     )
+                     or exists (
+                       select 1 from public.catalog_items ci
+                        where ci.category_id = l.sub_category_id
+                          and lower(ci.name) = lower(coalesce(pick.name, ''))
+                     )
+               ))
      select v.user_id, coalesce(v.auto_accept_leads, false) as auto_accept
        from public.vendors v, l
       where v.user_id <> coalesce(l.customer_id, '00000000-0000-0000-0000-000000000000'::uuid)
         and coalesce(v.is_blocked, false) = false
-        and coalesce(v.status, 'active') in ('active', 'approved')
+        and coalesce(v.status, 'active') in ('active', 'approved', 'pending')
         and (not coalesce(l.online_only, false) or coalesce(v.is_online, true))
         -- Showcase and placeholder shops have no account, so there is nobody to notify.
         and exists (select 1 from public.local_users u where u.id = v.user_id)
@@ -176,7 +209,9 @@ export async function findVendorsForLead(leadId: string) {
              or (coalesce(v.live_lat, v.lat) is not null
                  and ${dist} <= coalesce(l.search_radius_km, 5)
                  and (coalesce(v.service_radius_km, 10) = 0 or ${dist} <= coalesce(v.service_radius_km, 10))))
-        and (l.sub_category_id is null or v.user_id in (select vendor_id from mapped))
+        and (l.sub_category_id is null
+             or v.user_id in (select vendor_id from mapped)
+             or v.user_id in (select user_id from picked))
         and (l.trade_filter is null or v.trade is null or lower(v.trade) = any(l.trade_filter))
         and (not coalesce(l.verified_only, false) or coalesce(v.verified, false))
       order by case when l.lat is null or coalesce(v.live_lat, v.lat) is null then 1e9 else ${dist} end
@@ -193,6 +228,7 @@ export async function matchLeadToVendors(leadId: string) {
   const rows = await findVendorsForLead(leadId);
   if (!rows.length) {
     await pool.query(`update public.leads set is_marketplace = true, updated_at = now() where id = $1`, [leadId]);
+    await logLeadActivity(leadId, "marketplace", "No matching vendor was in range, so the request opened in the marketplace");
     return { notified: 0, auto_accepted: 0, marketplace: true };
   }
   await pool.query(`update public.leads set is_marketplace = false, updated_at = now() where id = $1 and coalesce(is_marketplace, false)`, [leadId]);
@@ -202,24 +238,33 @@ export async function matchLeadToVendors(leadId: string) {
      on conflict (lead_id, vendor_id) do nothing`,
     [leadId, rows.map((r) => r.user_id)],
   );
-  // Awaited: on serverless, work left running after the response may never finish.
-  await Promise.all(
-    rows
-      .filter((x) => !x.auto_accept)
-      .map((r) =>
-        sendLeadPushToVendorInternal({ vendor_id: r.user_id, lead_id: leadId }).catch((err) =>
-          console.warn("[match] push", err instanceof Error ? err.message : err),
-        ),
-      ),
-  );
+  const notify = async (vendorId: string) => {
+    try {
+      const result = await sendLeadPushToVendorInternal({ vendor_id: vendorId, lead_id: leadId });
+      await logLeadActivity(leadId, result.ok ? "notified" : "notify_failed", result.ok ? "Vendor notification was sent" : "Vendor notification was not delivered", {
+        vendor_id: vendorId,
+        reason: result.ok ? null : "reason" in result ? result.reason : "delivery_failed",
+      }, { id: vendorId, role: "vendor" });
+      if (!result.ok) console.warn("[match] push", "reason" in result ? result.reason : "delivery_failed");
+    } catch {
+      await logLeadActivity(leadId, "notify_failed", "Vendor notification failed", { vendor_id: vendorId }, { id: vendorId, role: "vendor" });
+      console.warn("[match] push failed");
+    }
+  };
+  // Start sending immediately; do not spend the auto-accept window waiting for FCM.
+  const pushes = rows.filter((x) => !x.auto_accept).map((r) => notify(r.user_id));
   let autoAccepted = 0;
   for (const r of rows.filter((x) => x.auto_accept)) {
     try {
       const res = await acceptLeadForVendor(leadId, r.user_id, { auto: true });
       if (res.ok) autoAccepted++;
+      // No coins: the offer is still pending and needs a manual response.
+      else if (res.reason === "insufficient_coins") pushes.push(notify(r.user_id));
     } catch (err) {
       console.warn("[match] auto-accept", err instanceof Error ? err.message : err);
     }
   }
+  await logLeadActivity(leadId, "matched", `Request matched ${rows.length} vendor${rows.length === 1 ? "" : "s"}`, { vendors: rows.length });
+  await Promise.all(pushes);
   return { notified: rows.length, auto_accepted: autoAccepted, marketplace: false };
 }

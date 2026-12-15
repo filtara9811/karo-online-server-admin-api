@@ -74,6 +74,15 @@ function parseLead(r: Record<string, unknown>): LeadRow {
 export default function LeadsPage() {
   const [bucket, setBucket] = useState<Bucket>("active");
   const [detail, setDetail] = useState<LeadRow | null>(null);
+  const activityQ = useQuery({
+    queryKey: ["lead-activity", detail?.id],
+    enabled: Boolean(detail?.id),
+    queryFn: async () => {
+      const raw = await apiFetch(`/v1/admin/leads/${detail!.id}/activity`);
+      const body = raw as { activity?: Record<string, unknown>[] };
+      return Array.isArray(body.activity) ? body.activity : [];
+    },
+  });
   const [acting, setActing] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
 
@@ -293,6 +302,25 @@ export default function LeadsPage() {
                 <p className="text-[10px] text-[#f5d97a]/60">Reason</p>
                 <p className="text-sm font-bold text-[#f5d97a]">{detail.marketplace_reason || "—"}</p>
               </div>
+            </div>
+
+            <p className="text-xs font-bold text-[#d4af37] mb-2">Activity</p>
+            <div className="space-y-1 mb-4 max-h-48 overflow-y-auto">
+              {activityQ.isLoading && <p className="text-xs text-[#f5d97a]/50">Loading activity…</p>}
+              {!activityQ.isLoading && (activityQ.data ?? []).length === 0 && (
+                <p className="text-xs text-[#f5d97a]/50 italic">No activity recorded for this request yet.</p>
+              )}
+              {(activityQ.data ?? []).map((row) => {
+                const when = str(row.created_at);
+                return (
+                  <div key={str(row.id)} className="bg-white/5 rounded px-2 py-1.5 text-xs">
+                    <p className="text-[#f5d97a]">{str(row.message, str(row.event))}</p>
+                    <p className="text-[10px] text-[#f5d97a]/50">
+                      {str(row.actor_role, "system")} · {when ? new Date(when).toLocaleString() : "—"}
+                    </p>
+                  </div>
+                );
+              })}
             </div>
 
             <p className="text-xs font-bold text-[#d4af37] mb-2">

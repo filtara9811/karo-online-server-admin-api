@@ -9,6 +9,7 @@ import { seedSmsGateways } from "../lib/seed-admin.js";
 import { getPool } from "../lib/pg-client.js";
 import { approveDeskItem, assignTask, createStaffTicket, decideWithdrawal, grantStaff, issueQrStock, listPendingDesk, listQrRequests, listStaffWithdrawals, reviewTask } from "../lib/staff-ops.js";
 import { settle } from "../lib/payments.js";
+import { leadActivity, logLeadActivity } from "../lib/lead-activity.js";
 import { checkGateway, decideRefund, financeSummary, listRefunds, rejectDeskItem, rejectOffer, sendBroadcast } from "../lib/admin-ops.js";
 import { FcmConfigSchema, getFcmStatus, pushToUser, saveFcmConfig } from "../lib/push.js";
 import {
@@ -403,6 +404,7 @@ adminRouter.post(
       await pool
         .query(`update public.lead_notifications set status = 'pending', updated_at = now() where lead_id = $1 and status = 'rejected'`, [lead_id])
         .catch(() => {});
+      await logLeadActivity(lead_id, "rebroadcast", "Admin sent the request to vendors again", {}, { id: req.userId, role: "admin" });
       return ok(res, { action, lead_id, lead: rows[0] });
     }
     if (action === "marketplace") {
@@ -417,6 +419,7 @@ adminRouter.post(
         [lead_id, reason ?? "admin"],
       );
       if (!rows[0]) return fail(res, 404, "Lead not found");
+      await logLeadActivity(lead_id, "marketplace", "Admin moved the request to the marketplace", { reason: reason ?? "admin" }, { id: req.userId, role: "admin" });
       return ok(res, { action, lead_id, lead: rows[0] });
     }
     const { rows } = await pool.query(
@@ -424,7 +427,17 @@ adminRouter.post(
       [lead_id],
     );
     if (!rows[0]) return fail(res, 404, "Lead not found");
+    await logLeadActivity(lead_id, "fulfilled", "Admin marked the request fulfilled", {}, { id: req.userId, role: "admin" });
     return ok(res, { action, lead_id, lead: rows[0] });
+  }),
+);
+
+adminRouter.get(
+  "/leads/:id/activity",
+  asyncHandler(async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) return fail(res, 400, "Invalid lead id");
+    return ok(res, { activity: await leadActivity(id.data) });
   }),
 );
 

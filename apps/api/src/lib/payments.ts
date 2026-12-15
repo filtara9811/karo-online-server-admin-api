@@ -66,7 +66,7 @@ export async function cashfreeConfig(purpose?: Purpose): Promise<CashfreeCfg | n
 /** Service wallet prefers Razorpay and coins prefer Cashfree, like the website; falls back to whichever is set up. */
 export async function pickProvider(purpose: Purpose): Promise<Provider | null> {
   const [rzp, cf] = await Promise.all([razorpayConfig(purpose), cashfreeConfig(purpose)]);
-  const order: Provider[] = gatewayPurpose(purpose) === "wallet_recharge" ? ["razorpay", "cashfree"] : ["cashfree", "razorpay"];
+  const order: Provider[] = ["razorpay", "cashfree"];
   return order.find((p) => (p === "razorpay" ? rzp : cf)) ?? null;
 }
 

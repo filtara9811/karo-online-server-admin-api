@@ -50,10 +50,31 @@ function guard(fn: (req: import("express").Request, res: import("express").Respo
 function setClause(body: Record<string, unknown>, start = 2) {
   const cols = Object.keys(body).filter((k) => body[k] !== undefined);
   return {
-    sql: cols.map((c, i) => `"${c}" = $${i + start}`).join(", "),
-    values: cols.map((c) => body[c]),
+    sql: cols
+      .map((c, i) => {
+        const ph = `$${i + start}`;
+        if (c === "join_selections") return `"${c}" = ${ph}::jsonb`;
+        return `"${c}" = ${ph}`;
+      })
+      .join(", "),
+    values: cols.map((c) => sqlValue(c, body[c])),
     empty: cols.length === 0,
   };
+}
+
+function sqlValue(col: string, value: unknown) {
+  if (col === "join_selections" && value != null && typeof value === "object") {
+    return JSON.stringify(value);
+  }
+  return value;
+}
+
+function summarizeJoinSelections(sel: Record<string, string[]> | undefined) {
+  if (!sel || !Object.keys(sel).length) return "(none)";
+  return Object.entries(sel)
+    .map(([k, v]) => `${k}: ${(v ?? []).slice(0, 12).join(", ")}${(v?.length ?? 0) > 12 ? "…" : ""}`)
+    .join(" | ")
+    .slice(0, 1800);
 }
 
 function maskPhone(phone: unknown) {
@@ -156,6 +177,8 @@ const BusinessSchema = z.object({
   cover_image_url: optStr(1000),
   gallery_urls: z.array(z.string().max(1000)).max(12).optional(),
   staff_code: z.string().trim().max(20).optional(),
+  // Join-as-seller category → services map (My Services filters to these).
+  join_selections: z.record(z.array(z.string().max(120)).max(80)).optional(),
 });
 
 vendorRouter.post(
@@ -166,10 +189,11 @@ vendorRouter.post(
     const { staff_code, ...b } = parsed.data;
     const uid = req.userId!;
     const cols = Object.keys(b).filter((k) => (b as Record<string, unknown>)[k] !== undefined);
-    const values = cols.map((c) => (b as Record<string, unknown>)[c]);
+    const values = cols.map((c) => sqlValue(c, (b as Record<string, unknown>)[c]));
+    const placeholders = cols.map((c, i) => (c === "join_selections" ? `$${i + 2}::jsonb` : `$${i + 2}`));
     const { rows } = await q(
       `insert into public.vendors (id, user_id, ${cols.map((c) => `"${c}"`).join(", ")}, onboarding_step, updated_at)
-       values ($1, $1, ${cols.map((_, i) => `$${i + 2}`).join(", ")}, 2, now())
+       values ($1, $1, ${placeholders.join(", ")}, 2, now())
        on conflict (user_id) do update set
          ${cols.map((c) => `"${c}" = excluded."${c}"`).join(", ")},
          onboarding_step = greatest(coalesce(public.vendors.onboarding_step, 0), 2),
@@ -177,7 +201,18 @@ vendorRouter.post(
        returning *`,
       [uid, ...values],
     );
-    await q(`insert into public.vendor_wallets (vendor_id) values ($1) on conflict (vendor_id) do nothing`, [uid]);
+    await q(
+      `insert into public.vendor_wallets (vendor_id, leadx_coins)
+       values ($1, 1000)
+       on conflict (vendor_id) do nothing`,
+      [uid],
+    );
+    await q(
+      `update public.vendors
+          set status = 'active', updated_at = now()
+        where user_id = $1 and coalesce(status, 'pending') in ('pending', 'draft')`,
+      [uid],
+    );
     const { attributeVendorJoin } = await import("../lib/staff-ops.js");
     await attributeVendorJoin(uid, b.whatsapp, staff_code).catch((err) => {
       console.warn("[vendor-join] staff attribution", err instanceof Error ? err.message : err);
@@ -241,14 +276,64 @@ vendorRouter.post(
 vendorRouter.get(
   "/catalog",
   guard(async (req, res) => {
-    const [types, categories, groups, items, mappings] = await Promise.all([
+    const [types, categories, groups, items, mappings, vendor] = await Promise.all([
       q(`select id, name, code, icon, sort_order from public.catalog_types where coalesce(is_active, true) order by sort_order, name`),
       q(`select id, name, slug, image_url, icon, parent_id, type_id, sort_order, group_tag from public.categories where coalesce(is_active, true) order by sort_order, name`),
       q(`select id, name, category_id, icon, image_url, sort_order from public.catalog_groups where coalesce(is_active, true) order by sort_order, name`),
       q(`select id, name, category_id, image_url, icon, group_tag, price_min, price_max, sort_order from public.catalog_items where coalesce(is_active, true) order by sort_order, name`),
       q(`select item_id, price_min, price_max, notes, variations, is_active from public.vendor_item_mappings where vendor_id = $1`, [req.userId]),
+      loadVendor(req.userId!),
     ]);
-    return ok(res, { types: types.rows, categories: categories.rows, groups: groups.rows, items: items.rows, mappings: mappings.rows });
+    return ok(res, {
+      types: types.rows,
+      categories: categories.rows,
+      groups: groups.rows,
+      items: items.rows,
+      mappings: mappings.rows,
+      join_selections: vendor?.join_selections ?? {},
+    });
+  }),
+);
+
+const CategoryChangeSchema = z.object({
+  join_selections: z.record(z.array(z.string().max(120)).max(80)).default({}),
+  note: optStr(500),
+});
+
+/** Vendor updates join categories/services; admin gets a feedback ticket. */
+vendorRouter.post(
+  "/category-change",
+  guard(async (req, res) => {
+    const v = await requireVendor(req.userId!);
+    const parsed = CategoryChangeSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return zodFail(res, parsed.error);
+    const next = parsed.data.join_selections;
+    const prev = (v.join_selections ?? {}) as Record<string, string[]>;
+    const { rows } = await q(
+      `update public.vendors set join_selections = $2::jsonb, updated_at = now() where user_id = $1 returning *`,
+      [req.userId, JSON.stringify(next)],
+    );
+    const shop = String(v.business_name ?? v.owner_name ?? "Vendor");
+    const phone = String(v.whatsapp ?? "");
+    const message = [
+      `[category-change] ${shop}${phone ? ` · ${phone}` : ""}`,
+      `Before: ${summarizeJoinSelections(prev)}`,
+      `After: ${summarizeJoinSelections(next)}`,
+      parsed.data.note ? `Note: ${parsed.data.note}` : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    try {
+      await q(
+        `insert into public.feedback_reports (user_id, message, status, priority, reporter_role)
+         values ($1, $2, 'open', 'high', 'vendor')`,
+        [req.userId, message],
+      );
+    } catch {
+      // Narrow schema: message-only insert still notifies admin Feedback desk.
+      await q(`insert into public.feedback_reports (user_id, message) values ($1, $2)`, [req.userId, message]);
+    }
+    return ok(res, { vendor: rows[0], reported: true });
   }),
 );
 
@@ -364,16 +449,21 @@ vendorRouter.get(
          join public.vendors v on v.user_id = n.vendor_id
          left join public.categories c on c.id = l.sub_category_id
          left join public.customers cu on cu.user_id = l.customer_id
-        where n.vendor_id = $1 and n.status = 'pending' and n.created_at > now() - interval '2 minutes'
+        where n.vendor_id = $1 and n.status = 'pending'
+          and coalesce(n.auto_accept_at, n.created_at + interval '15 seconds') > now()
+          and l.status not in ('cancelled', 'completed', 'expired', 'closed', 'fulfilled')
+          and greatest(coalesce(l.accepted_count, 0), coalesce(cardinality(l.accepted_vendor_ids), 0)) < $2
+          and not ($1::uuid = any(coalesce(l.accepted_vendor_ids, '{}')))
         order by n.created_at desc
         limit 5`,
-      [req.userId],
+      [req.userId, LEAD_BAZAR_CAP],
     );
     const origin = { lat: v.live_lat ?? v.lat, lng: v.live_lng ?? v.lng };
     const alerts = rows.map((r) => {
       const s = shapeLead(r, req.userId!, origin) as Record<string, unknown>;
       const { accepted_vendor_ids: _ids, lat: _lat, lng: _lng, ...rest } = s;
-      return { ...rest, customer_name: String(r.customer_name ?? "").trim().split(/\s+/)[0] || null };
+      // The notification has its own response window, not the marketplace countdown.
+      return { ...rest, expires_at: r.expires_at, customer_name: String(r.customer_name ?? "").trim().split(/\s+/)[0] || null };
     });
     return ok(res, { alerts, server_time: new Date().toISOString() });
   }),
